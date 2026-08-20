@@ -1,0 +1,87 @@
+# Project Guidelines & Agent Instructions
+
+## 1. Project Overview
+
+`office2prompt` is a toolkit designed to extract and convert Microsoft Office documents (Word, PowerPoint, and Excel) into clean, structured, AI-friendly text and Markdown representations for LLM prompts and context ingestion.
+
+The core conversion scripts are located under `skills/office2prompt/scripts/`:
+
+- `excel2prompt.vbs`: Converts Excel workbooks (`.xlsx`, `.xlsx`, `.xls`) into structured text/markdown tables.
+- `ppt2prompt.vbs`: Converts PowerPoint presentations (`.pptx`, `.pptm`, `.ppt`) into structured slide-by-slide text/markdown.
+- `word2prompt.vbs`: Converts Word documents (`.docx`, `.docm`, `.doc`) into clean structured markdown/text.
+
+---
+
+## 2. Language & Communication Rules
+
+- **User Interaction**: Respond in the same language that the user uses. If the user's language cannot be determined, default to Chinese.
+- **Code & Documentation**: Regardless of the conversation language, **all code, comments, docstrings, and repository documentation (including markdown files) must strictly be written in English**, unless explicitly requested otherwise by the user.
+
+---
+
+## 3. Technology Stack & Environment
+
+- **Target OS**: Windows (executed via Windows Script Host: `cscript.exe` / `wscript.exe`).
+- **Language**: VBScript (`.vbs`).
+- **Automation**: Microsoft Office COM Automation (`Excel.Application`, `PowerPoint.Application`, `Word.Application`).
+- **Output Encoding**: UTF-8 (using `ADODB.Stream` for robust character encoding handling across multilingual documents).
+
+---
+
+## 4. Script Design & Coding Guidelines
+
+### 4.1. Standalone & Self-Contained Architecture
+- **Zero Script Inter-dependencies**: Every script (`excel2prompt.vbs`, `ppt2prompt.vbs`, `word2prompt.vbs`, etc.) must be 100% standalone and self-contained. Scripts must NOT import, include, or depend on any other local/shared script files (e.g., via `ExecuteGlobal` or `wsf` includes).
+- **Self-Contained Utilities**: All utility functions (such as UTF-8 stream writing, string formatting, escaping, collections handling, and error routines) must be implemented directly inside the respective script.
+- **Portability**: Each script must execute cleanly on a vanilla Windows environment with standard Office COM objects and Windows Script Host (`cscript.exe`) with zero extra runtime setup.
+
+### 4.2. Robust COM Object Lifecycle Management
+
+- **Application Instance Acquisition & Lifecycle**:
+  - Prefer attaching to an existing running Office instance (using `GetObject(, "<App>.Application")`) before creating a new instance (`CreateObject("<App>.Application")`).
+  - When attaching to an existing instance, do **not** call `.Quit()` upon script completion (keep the user's existing application running).
+  - When a new application instance is created by the script:
+    - Launch it in visible mode (e.g., `.Visible = True`).
+    - Call `.Quit()` during cleanup only if all documents/workbooks/presentations in the instance are closed.
+- **Document Management & Safe Cleanup**:
+  - Check if the target document/workbook/presentation is already open. If already open, reuse the open document and do **not** close it upon script completion.
+  - If the document was opened by the script, safely close it discarding any changes (`SaveChanges = False`).
+  - Always explicitly release COM object references (`Set obj = Nothing`) in `Finally`-equivalent error handling routines to prevent memory leaks and orphaned background processes (`EXCEL.EXE`, `POWERPNT.EXE`, `WINWORD.EXE`).
+
+### 4.3. Output Quality for AI Prompts
+
+- Preserve structural semantics (headings, list levels, tables, metadata, sheet names, slide titles, notes).
+- Eliminate redundant whitespace, non-printable characters, and boilerplate noise.
+- Output clean Markdown or structured plain-text formatted for optimal token efficiency and LLM comprehension.
+
+### 4.4. CLI & Parameter Handling
+
+- Support standard CLI invocation: `cscript //Nologo <script_name>.vbs <input_file_path> [output_file_path] [options]`.
+- Output to stdout if no output file path is provided, or write to file if specified.
+- Return standard exit codes (0 for success, non-zero for errors) with descriptive error messages written to `WScript.StdErr`.
+
+### 4.5. Output Format Specifications
+
+- **Word**: See [word_output_format.md](docs/word_output_format.md) for page-by-page YAML schema, shape coordinates, connections, markdown table representations, footnotes, and comments.
+- **PowerPoint**: See [ppt_output_format.md](docs/ppt_output_format.md) for slide-by-slide YAML schema, layout types, speaker notes, shape coordinates, connections, and comments.
+- **Excel**: See [excel_output_format.md](docs/excel_output_format.md) for sheet-by-sheet 2D array cell address mapping (`A1: value`), used range bounds, and shapes/charts.
+
+## 5. Directory Structure
+
+```
+office2prompt/
+├── .agents/                      # Agent customizations & local configs (if applicable)
+├── docs/                         # Output format specifications and schemas
+│   ├── excel_output_format.md    # Excel YAML output schema & examples
+│   ├── ppt_output_format.md      # PowerPoint YAML output schema & examples
+│   └── word_output_format.md     # Word YAML output schema & examples
+├── skills/
+│   └── office2prompt/
+│       ├── SKILL.md              # Skill definition and usage guidelines
+│       └── scripts/
+│           ├── excel2prompt.vbs  # Excel to prompt conversion script
+│           ├── ppt2prompt.vbs    # PowerPoint to prompt conversion script
+│           └── word2prompt.vbs   # Word to prompt conversion script
+├── AGENTS.md                     # Agent rules and repository standards
+└── README.md                     # Project documentation
+```
