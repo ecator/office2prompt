@@ -56,9 +56,25 @@ The core conversion scripts are located under `skills/office2prompt/scripts/`:
 
 ### 4.4. CLI & Parameter Handling
 
-- Support standard CLI invocation: `cscript //Nologo <script_name>.vbs <input_file_path> [output_file_path] [options]`.
-- Output to stdout if no output file path is provided, or write to file if specified.
-- Return standard exit codes (0 for success, non-zero for errors) with descriptive error messages written to `WScript.StdErr`.
+- **CLI Invocation**: `cscript //Nologo <script_name>.vbs <input> [output]`
+  - Only two positional parameters are supported: `<input>` (required) and `[output]` (optional).
+- **`<input>` Parameter Resolution**:
+  - **Matching File Extension** (e.g., `.xlsx`, `.xlsm`, `.xls` for Excel; `.pptx`, `.pptm`, `.ppt` for PowerPoint; `.docx`, `.docm`, `.doc` for Word):
+    1. **Active Application Instance Lookup**: First, search open objects in running instances (e.g., `Workbooks`, `Presentations`, `Documents`). If a matching open document is found, use it directly as the target. In this case, do **not** close the document after processing.
+    2. **Filesystem Path Lookup**: If not found in any running instance, locate the file by its path on the filesystem. If it exists, open it, perform conversion, and safely close it (`SaveChanges = False`) upon completion.
+  - **Directory Path**:
+    - If `<input>` is a directory, recursively traverse the directory tree and process every matching document (e.g., all Excel files for `excel2prompt.vbs`).
+- **`[output]` Parameter Resolution**:
+  - **Omitted (stdout)**:
+    - If `[output]` is not specified, output directly to standard output (`stdout`).
+    - Output format:
+      - **Single File Input**: Print the file name, followed by a newline, then the YAML content.
+      - **Directory Input**: Print the relative file path relative to `<input>`, followed by a newline, then the YAML content for each processed document.
+  - **Specified**:
+    - **Single File Input**: Write the YAML output directly to the specified file path.
+    - **Directory Input**: If `<input>` is a directory, `[output]` must also be a directory. Replicate the source directory structure within `[output]` and save each converted file by appending `.txt` to the original file name (e.g., `<original_file_name>.txt`).
+- **Exit Codes & Diagnostics**:
+  - Return standard exit codes (`0` for success, non-zero for errors) with descriptive error messages written to `WScript.StdErr`.
 
 ### 4.5. Output Format Specifications
 
