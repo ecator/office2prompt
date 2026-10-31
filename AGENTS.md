@@ -83,7 +83,28 @@ The core conversion scripts are located under `skills/office2prompt/scripts/`:
 - **PowerPoint**: See [ppt_output_format.md](docs/ppt_output_format.md) for slide-by-slide YAML schema, layout types, speaker notes, shape coordinates, connections, and comments.
 - **Excel**: See [excel_output_format.md](docs/excel_output_format.md) for sheet-by-sheet 2D array cell address mapping (`A1: value`), used range bounds, and shapes/charts.
 
-## 5. Directory Structure
+## 5. Temporary Scripts & Testing Automation (Python)
+
+Agents are permitted and encouraged to use Python scripts to generate test cases, verify test outputs, and accomplish auxiliary tasks. To ensure repository cleanliness and reproducible execution:
+
+- **Location Constraint**: All temporary, ad-hoc, and test-automation scripts **must strictly be placed in the `scratch/` directory** (e.g., `scratch/generate_fixtures.py`). If the `scratch/` directory does not exist, create it first before writing scripts. Do not place transient scripts in the root directory or other source folders.
+- **Inline Script Metadata (PEP 723)**: Any script dependencies must be explicitly declared in the file header using PEP 723 script inline metadata format. For example:
+  ```python
+  # /// script
+  # requires-python = ">=3.10"
+  # dependencies = [
+  #     "openpyxl",
+  #     "python-docx",
+  #     "python-pptx",
+  #     "pyyaml",
+  # ]
+  # ///
+  ```
+- **Execution via `uv run`**: All temporary scripts **must be executed using `uv run`** (e.g., `uv run scratch/<script_name>.py`) so dependencies are dynamically and cleanly resolved in an isolated environment.
+
+---
+
+## 6. Directory Structure
 
 ```
 office2prompt/
@@ -92,6 +113,7 @@ office2prompt/
 │   ├── excel_output_format.md    # Excel YAML output schema & examples
 │   ├── ppt_output_format.md      # PowerPoint YAML output schema & examples
 │   └── word_output_format.md     # Word YAML output schema & examples
+├── scratch/                      # Temporary scripts, scratchpads, and ad-hoc test runners
 ├── skills/
 │   └── office2prompt/
 │       ├── SKILL.md              # Skill definition and usage guidelines
@@ -99,6 +121,8 @@ office2prompt/
 │           ├── excel2prompt.vbs  # Excel to prompt conversion script
 │           ├── ppt2prompt.vbs    # PowerPoint to prompt conversion script
 │           └── word2prompt.vbs   # Word to prompt conversion script
+├── tests/                        # Test documents and verification fixtures
 ├── AGENTS.md                     # Agent rules and repository standards
 └── README.md                     # Project documentation
 ```
+
