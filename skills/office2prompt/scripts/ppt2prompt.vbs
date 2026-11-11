@@ -68,18 +68,53 @@ Function NormalizeNewlines(s)
     NormalizeNewlines = res
 End Function
 
+Function StripControlChars(s)
+    If IsNull(s) Or IsEmpty(s) Then
+        StripControlChars = ""
+        Exit Function
+    End If
+    Dim strIn, i, ch, code, sb
+    strIn = CStr(s)
+    strIn = Replace(strIn, Chr(11), vbLf)
+    strIn = Replace(strIn, Chr(30), "-")
+    strIn = Replace(strIn, Chr(160), " ")
+    Set sb = New StringBuilder
+    For i = 1 To Len(strIn)
+        ch = Mid(strIn, i, 1)
+        code = AscW(ch)
+        If code >= 0 And code < 32 Then
+            If code = 9 Or code = 10 Or code = 13 Then
+                sb.Append ch
+            End If
+        Else
+            sb.Append ch
+        End If
+    Next
+    StripControlChars = sb.ToString()
+End Function
+
 Function StripWhitespace(s)
     If IsNull(s) Or IsEmpty(s) Then
         StripWhitespace = ""
         Exit Function
     End If
-    Dim res
+    Dim res, ch
     res = CStr(s)
-    Do While Left(res, 1) = " " Or Left(res, 1) = vbTab Or Left(res, 1) = vbLf Or Left(res, 1) = vbCr
-        res = Mid(res, 2)
+    Do While Len(res) > 0
+        ch = Left(res, 1)
+        If ch = " " Or ch = vbTab Or ch = vbLf Or ch = vbCr Or ch = Chr(160) Then
+            res = Mid(res, 2)
+        Else
+            Exit Do
+        End If
     Loop
-    Do While Right(res, 1) = " " Or Right(res, 1) = vbTab Or Right(res, 1) = vbLf Or Right(res, 1) = vbCr
-        res = Left(res, Len(res) - 1)
+    Do While Len(res) > 0
+        ch = Right(res, 1)
+        If ch = " " Or ch = vbTab Or ch = vbLf Or ch = vbCr Or ch = Chr(160) Then
+            res = Left(res, Len(res) - 1)
+        Else
+            Exit Do
+        End If
     Loop
     StripWhitespace = res
 End Function
@@ -90,7 +125,7 @@ Function CleanPptText(txt)
         Exit Function
     End If
     Dim s
-    s = CStr(txt)
+    s = StripControlChars(CStr(txt))
     s = Replace(s, Chr(12), "")   ' Page break / Form feed
     s = Replace(s, Chr(7), "")    ' Cell mark
     s = Replace(s, Chr(11), vbLf) ' Soft line break (Shift+Enter)
@@ -106,14 +141,15 @@ Function CleanTableCellText(txt)
         Exit Function
     End If
     Dim s
-    s = CStr(txt)
+    s = StripControlChars(CStr(txt))
     s = Replace(s, Chr(12), "")
     s = Replace(s, Chr(7), "")
+    s = Replace(s, Chr(160), " ")
+    s = StripWhitespace(s)
     s = Replace(s, Chr(11), "<br>")
     s = Replace(s, vbCrLf, "<br>")
     s = Replace(s, vbCr, "<br>")
     s = Replace(s, vbLf, "<br>")
-    s = Replace(s, Chr(160), " ")
     s = Replace(s, "|", "\|")
     CleanTableCellText = StripWhitespace(s)
 End Function
@@ -124,7 +160,7 @@ Function EscapeYamlString(s)
         Exit Function
     End If
     Dim res
-    res = CStr(s)
+    res = StripControlChars(CStr(s))
     res = Replace(res, "\", "\\")
     res = Replace(res, """", "\""")
     res = Replace(res, vbCrLf, "\n")
@@ -155,17 +191,17 @@ End Function
 Function FormatBlockScalar(txt, indentStr)
     Dim s, lines, i, res
     s = NormalizeNewlines(txt)
-    If s = "" Then
+    If StripWhitespace(s) = "" Then
         FormatBlockScalar = ""
         Exit Function
     End If
     lines = Split(s, vbLf)
     res = "|-"
     For i = 0 To UBound(lines)
-        If lines(i) = "" Then
+        If StripWhitespace(lines(i)) = "" Then
             res = res & vbLf
         Else
-            res = res & vbLf & indentStr & lines(i)
+            res = res & vbLf & indentStr & RTrim(lines(i))
         End If
     Next
     FormatBlockScalar = res
@@ -322,7 +358,7 @@ Function GetSlideTitle(sld)
 End Function
 
 Function GetSlideLayoutName(sld)
-    Dim lEnum, mapped, name
+    Dim lEnum, mapped, name, nameLower
     lEnum = 0
     On Error Resume Next
     lEnum = sld.Layout
@@ -330,30 +366,25 @@ Function GetSlideLayoutName(sld)
 
     Select Case lEnum
         Case 1: mapped = "Title Slide"
-        Case 2: mapped = "Title and Content"
-        Case 3: mapped = "Section Header"
-        Case 4: mapped = "Two Content"
-        Case 5: mapped = "Comparison"
-        Case 6: mapped = "Title Only"
-        Case 7: mapped = "Blank"
-        Case 8: mapped = "Content with Caption"
-        Case 9: mapped = "Picture with Caption"
-        Case 10: mapped = "Vertical Title and Text"
-        Case 11: mapped = "Vertical Title and Text"
-        Case 12: mapped = "Large Object"
-        Case 13: mapped = "Object"
-        Case 14: mapped = "Text and Chart"
-        Case 15: mapped = "Chart and Text"
-        Case 16: mapped = "Text and Clip Art"
-        Case 17: mapped = "Clip Art and Text"
-        Case 18: mapped = "Text and Media Clip"
-        Case 19: mapped = "Media Clip and Text"
-        Case 20: mapped = "Text and Table"
-        Case 21: mapped = "Table and Text"
-        Case 22: mapped = "Text and Media Clip"
-        Case 23: mapped = "Media Clip and Text"
-        Case 24: mapped = "Text and Diagram"
-        Case 25: mapped = "Diagram and Text"
+        Case 2: mapped = "Title and Text"
+        Case 3: mapped = "Two Column Text"
+        Case 4: mapped = "Table"
+        Case 5: mapped = "Text and Chart"
+        Case 6: mapped = "Chart and Text"
+        Case 7: mapped = "Title and Diagram"
+        Case 8: mapped = "Chart"
+        Case 9: mapped = "Text and Clip Art"
+        Case 10: mapped = "Clip Art and Text"
+        Case 11: mapped = "Title Only"
+        Case 12: mapped = "Blank"
+        Case 15: mapped = "Vertical Title and Text"
+        Case 16: mapped = "Title and Content"
+        Case 29: mapped = "Two Content"
+        Case 32: mapped = "Custom"
+        Case 33: mapped = "Section Header"
+        Case 34: mapped = "Comparison"
+        Case 35: mapped = "Content with Caption"
+        Case 36: mapped = "Picture with Caption"
         Case Else: mapped = ""
     End Select
 
@@ -366,8 +397,30 @@ Function GetSlideLayoutName(sld)
     On Error Resume Next
     name = sld.CustomLayout.Name
     On Error GoTo 0
+
     If name <> "" Then
-        GetSlideLayoutName = name
+        nameLower = LCase(name)
+        If InStr(nameLower, "blank") > 0 Then
+            GetSlideLayoutName = "Blank"
+        ElseIf InStr(nameLower, "title and content") > 0 Then
+            GetSlideLayoutName = "Title and Content"
+        ElseIf InStr(nameLower, "title slide") > 0 Then
+            GetSlideLayoutName = "Title Slide"
+        ElseIf InStr(nameLower, "two content") > 0 Then
+            GetSlideLayoutName = "Two Content"
+        ElseIf InStr(nameLower, "section header") > 0 Then
+            GetSlideLayoutName = "Section Header"
+        ElseIf InStr(nameLower, "comparison") > 0 Then
+            GetSlideLayoutName = "Comparison"
+        ElseIf InStr(nameLower, "title only") > 0 Then
+            GetSlideLayoutName = "Title Only"
+        ElseIf InStr(nameLower, "content with caption") > 0 Then
+            GetSlideLayoutName = "Content with Caption"
+        ElseIf InStr(nameLower, "picture with caption") > 0 Then
+            GetSlideLayoutName = "Picture with Caption"
+        Else
+            GetSlideLayoutName = name
+        End If
     Else
         GetSlideLayoutName = "Custom"
     End If
@@ -401,16 +454,33 @@ Function ExtractSlideNotes(sld)
 End Function
 
 Function GetShapeTypeName(shp)
-    Dim t
+    Dim t, hasSa, hasTbl, hasCh
+    hasSa = False
+    hasTbl = False
+    hasCh = False
+
     On Error Resume Next
-    If shp.HasTable Then
+    If shp.HasTable Then hasTbl = True
+    If shp.HasChart Then hasCh = True
+    If shp.HasSmartArt Then hasSa = True
+    If shp.Type = 24 Then hasSa = True
+    On Error GoTo 0
+
+    If hasTbl Then
         GetShapeTypeName = "Table"
         Exit Function
     End If
-    If shp.HasChart Then
+    If hasCh Then
         GetShapeTypeName = "Chart"
         Exit Function
     End If
+    If hasSa Then
+        GetShapeTypeName = "SmartArt"
+        Exit Function
+    End If
+
+    t = 0
+    On Error Resume Next
     t = shp.Type
     If Err.Number <> 0 Then
         Err.Clear
@@ -431,11 +501,17 @@ Function GetShapeTypeName(shp)
                     GetShapeTypeName = "Title"
                 Case 2, 4 ' ppPlaceholderBody, ppPlaceholderSubtitle
                     GetShapeTypeName = "TextBox"
+                Case 11 ' ppPlaceholderSmartArt
+                    GetShapeTypeName = "SmartArt"
+                Case 18 ' ppPlaceholderPicture
+                    GetShapeTypeName = "Picture"
                 Case 7 ' ppPlaceholderObject
-                    If shp.HasTable Then
+                    If hasTbl Then
                         GetShapeTypeName = "Table"
-                    ElseIf shp.HasChart Then
+                    ElseIf hasCh Then
                         GetShapeTypeName = "Chart"
+                    ElseIf hasSa Then
+                        GetShapeTypeName = "SmartArt"
                     Else
                         GetShapeTypeName = "TextBox"
                     End If
@@ -463,23 +539,26 @@ Function GetShapeTypeName(shp)
             ast = shp.AutoShapeType
             On Error GoTo 0
             Select Case ast
-                Case 1: GetShapeTypeName = "Rectangle"
-                Case 5: GetShapeTypeName = "RoundedRectangle"
+                Case 1, 61: GetShapeTypeName = "Rectangle"
+                Case 2, 64: GetShapeTypeName = "Parallelogram"
+                Case 3: GetShapeTypeName = "Trapezoid"
+                Case 4, 63: GetShapeTypeName = "Diamond"
+                Case 5, 62, 69: GetShapeTypeName = "RoundedRectangle"
+                Case 7: GetShapeTypeName = "IsoscelesTriangle"
+                Case 8: GetShapeTypeName = "RightTriangle"
                 Case 9: GetShapeTypeName = "Oval"
-                Case 3: GetShapeTypeName = "IsoscelesTriangle"
-                Case 4: GetShapeTypeName = "RightTriangle"
-                Case 13: GetShapeTypeName = "Diamond"
-                Case 16: GetShapeTypeName = "Hexagon"
-                Case 19: GetShapeTypeName = "Can"
-                Case 20: GetShapeTypeName = "Cube"
+                Case 10, 16: GetShapeTypeName = "Hexagon"
+                Case 13: GetShapeTypeName = "Can"
+                Case 14, 20: GetShapeTypeName = "Cube"
                 Case 33: GetShapeTypeName = "RightArrow"
                 Case 34: GetShapeTypeName = "LeftArrow"
                 Case 35: GetShapeTypeName = "UpArrow"
                 Case 36: GetShapeTypeName = "DownArrow"
-                Case 55: GetShapeTypeName = "Cloud"
-                Case 61: GetShapeTypeName = "RectangularCallout"
-                Case 62: GetShapeTypeName = "RoundedRectangularCallout"
-                Case 63: GetShapeTypeName = "OvalCallout"
+                Case 55, 179: GetShapeTypeName = "Cloud"
+                Case 105: GetShapeTypeName = "RectangularCallout"
+                Case 106: GetShapeTypeName = "RoundedRectangularCallout"
+                Case 107: GetShapeTypeName = "OvalCallout"
+                Case 108: GetShapeTypeName = "CloudCallout"
                 Case Else
                     If InStr(LCase(shp.Name), "text") > 0 Then
                         GetShapeTypeName = "TextBox"
@@ -497,28 +576,46 @@ Function GetShapeTypeName(shp)
 End Function
 
 Function IsConnectorShape(shp)
-    Dim res
-    res = False
+    Dim isConn, shpType
+    isConn = 0
+    shpType = 0
     On Error Resume Next
-    If shp.Connector = -1 Then
-        res = True
-    ElseIf shp.Type = 9 Then ' msoLine
-        If shp.ConnectorFormat.BeginConnected Or shp.ConnectorFormat.EndConnected Then
-            res = True
-        End If
-    End If
+    isConn = shp.Connector
+    shpType = shp.Type
     On Error GoTo 0
-    IsConnectorShape = res
+
+    If isConn <> -1 And shpType <> 9 Then
+        IsConnectorShape = False
+        Exit Function
+    End If
+
+    Dim bConn, eConn
+    bConn = 0
+    eConn = 0
+    On Error Resume Next
+    bConn = shp.ConnectorFormat.BeginConnected
+    eConn = shp.ConnectorFormat.EndConnected
+    On Error GoTo 0
+
+    If bConn = -1 Or eConn = -1 Then
+        IsConnectorShape = True
+    ElseIf isConn = -1 And shpType <> 9 Then
+        IsConnectorShape = True
+    Else
+        IsConnectorShape = False
+    End If
 End Function
 
 Function ExtractPptShapeText(shp)
     Dim res
     res = ""
+
     On Error Resume Next
     If shp.HasTable Then
         ExtractPptShapeText = ""
         Exit Function
     End If
+
     If shp.HasChart Then
         If shp.Chart.HasTitle Then
             res = shp.Chart.ChartTitle.Text
@@ -527,14 +624,65 @@ Function ExtractPptShapeText(shp)
         Exit Function
     End If
 
+    Dim hasSa
+    hasSa = False
+    If shp.HasSmartArt Then hasSa = True
+    If shp.Type = 24 Then hasSa = True
+    On Error GoTo 0
+
+    If hasSa Then
+        Dim saCount, sai, saNode, saNodeTxt, saTxt, saLevel, saPrefix
+        saTxt = ""
+        saCount = 0
+        On Error Resume Next
+        saCount = shp.SmartArt.AllNodes.Count
+        If Err.Number <> 0 Then Err.Clear: saCount = 0
+        For sai = 1 To saCount
+            Set saNode = Nothing
+            Set saNode = shp.SmartArt.AllNodes(sai)
+            If Not saNode Is Nothing Then
+                saNodeTxt = CleanPptText(saNode.TextFrame2.TextRange.Text)
+                If saNodeTxt <> "" Then
+                    saLevel = 1
+                    On Error Resume Next
+                    saLevel = saNode.Level
+                    On Error GoTo 0
+                    If saLevel < 1 Then saLevel = 1
+                    saPrefix = String((saLevel - 1) * 2, " ")
+                    If saTxt <> "" Then saTxt = saTxt & vbLf
+                    saTxt = saTxt & saPrefix & saNodeTxt
+                End If
+            End If
+        Next
+        On Error GoTo 0
+        ExtractPptShapeText = StripWhitespace(saTxt)
+        Exit Function
+    End If
+
+    On Error Resume Next
     If shp.HasTextFrame Then
         If shp.TextFrame.HasText Then
-            Dim tr, pCount, pIdx, para, pText, bType, indLvl, prefix
+            Dim tr, pCount, pIdx, para, pText, bType, indLvl, prefix, minLvl, effLvl
             Set tr = shp.TextFrame.TextRange
             pCount = tr.Paragraphs.Count
             Dim pLines(), pLineCount
-            ReDim pLines(pCount)
+            ReDim pLines(pCount * 2)
             pLineCount = 0
+
+            minLvl = 999
+            For pIdx = 1 To pCount
+                Set para = tr.Paragraphs(pIdx)
+                pText = CleanPptText(para.Text)
+                If pText <> "" Then
+                    indLvl = 1
+                    On Error Resume Next
+                    indLvl = para.IndentLevel
+                    On Error GoTo 0
+                    If indLvl < 1 Then indLvl = 1
+                    If indLvl < minLvl Then minLvl = indLvl
+                End If
+            Next
+            If minLvl = 999 Or minLvl < 1 Then minLvl = 1
 
             For pIdx = 1 To pCount
                 Set para = tr.Paragraphs(pIdx)
@@ -548,33 +696,55 @@ Function ExtractPptShapeText(shp)
                     On Error GoTo 0
 
                     If indLvl < 1 Then indLvl = 1
+                    effLvl = indLvl - minLvl + 1
+                    If effLvl < 1 Then effLvl = 1
 
                     prefix = ""
                     If bType = 1 Then ' ppBulletUnnumbered
                         If StartsWithBullet(pText) Then
-                            prefix = String((indLvl - 1) * 2, " ")
+                            prefix = String((effLvl - 1) * 2, " ")
                         Else
-                            prefix = String((indLvl - 1) * 2, " ") & "- "
+                            prefix = String((effLvl - 1) * 2, " ") & "- "
                         End If
                     ElseIf bType = 2 Then ' ppBulletNumbered
                         If StartsWithNumber(pText) Then
-                            prefix = String((indLvl - 1) * 2, " ")
+                            prefix = String((effLvl - 1) * 2, " ")
                         Else
                             Dim bNum
                             bNum = 1
                             On Error Resume Next
                             bNum = para.ParagraphFormat.Bullet.Number
                             On Error GoTo 0
-                            prefix = String((indLvl - 1) * 2, " ") & CStr(bNum) & ". "
+                            prefix = String((effLvl - 1) * 2, " ") & CStr(bNum) & ". "
                         End If
                     Else
-                        If indLvl > 1 Then
-                            prefix = String((indLvl - 1) * 2, " ")
+                        If effLvl > 1 Then
+                            prefix = String((effLvl - 1) * 2, " ")
                         End If
                     End If
 
-                    pLines(pLineCount) = prefix & pText
-                    pLineCount = pLineCount + 1
+                    If InStr(pText, vbLf) > 0 Then
+                        Dim subLines, sli, contPrefix
+                        subLines = Split(pText, vbLf)
+                        contPrefix = String(Len(prefix), " ")
+                        For sli = 0 To UBound(subLines)
+                            If pLineCount > UBound(pLines) Then
+                                ReDim Preserve pLines(UBound(pLines) * 2 + 10)
+                            End If
+                            If sli = 0 Then
+                                pLines(pLineCount) = prefix & subLines(sli)
+                            Else
+                                pLines(pLineCount) = contPrefix & subLines(sli)
+                            End If
+                            pLineCount = pLineCount + 1
+                        Next
+                    Else
+                        If pLineCount > UBound(pLines) Then
+                            ReDim Preserve pLines(UBound(pLines) * 2 + 10)
+                        End If
+                        pLines(pLineCount) = prefix & pText
+                        pLineCount = pLineCount + 1
+                    End If
                 End If
             Next
 
@@ -587,6 +757,14 @@ Function ExtractPptShapeText(shp)
                 res = Join(finalLines, vbLf)
             End If
         End If
+    End If
+
+    If res = "" Then
+        On Error Resume Next
+        If shp.TextFrame2.HasText Then
+            res = CleanPptText(shp.TextFrame2.TextRange.Text)
+        End If
+        On Error GoTo 0
     End If
 
     If res = "" And shp.Type = 6 Then ' msoGroup
@@ -674,8 +852,15 @@ Function FormatPptTableMarkdown(tbl)
 End Function
 
 Function CompareShapes(s1, s2)
-    Dim topDiff
-    topDiff = s1.Top - s2.Top
+    Dim t1, t2, l1, l2, topDiff
+    t1 = 0: t2 = 0: l1 = 0: l2 = 0
+    On Error Resume Next
+    t1 = s1.Top
+    t2 = s2.Top
+    l1 = s1.Left
+    l2 = s2.Left
+    On Error GoTo 0
+    topDiff = t1 - t2
     If Abs(topDiff) > 5 Then
         If topDiff < 0 Then
             CompareShapes = -1
@@ -683,9 +868,9 @@ Function CompareShapes(s1, s2)
             CompareShapes = 1
         End If
     Else
-        If s1.Left < s2.Left Then
+        If l1 < l2 Then
             CompareShapes = -1
-        ElseIf s1.Left > s2.Left Then
+        ElseIf l1 > l2 Then
             CompareShapes = 1
         Else
             CompareShapes = 0
@@ -733,6 +918,11 @@ Function ProcessPresentation(pres)
 
     Dim totalSlides, slideWidth, slideHeight
     totalSlides = pres.Slides.Count
+
+    If title = "" And totalSlides > 0 Then
+        title = GetSlideTitle(pres.Slides(1))
+    End If
+
     slideWidth = 960.0
     slideHeight = 540.0
     On Error Resume Next
@@ -747,6 +937,13 @@ Function ProcessPresentation(pres)
     sb.AppendLine "  slide_width: " & FormatCoord(slideWidth)
     sb.AppendLine "  slide_height: " & FormatCoord(slideHeight)
     sb.AppendLine ""
+
+    If totalSlides = 0 Then
+        sb.AppendLine "slides: []"
+        ProcessPresentation = sb.ToString()
+        Exit Function
+    End If
+
     sb.AppendLine "slides:"
 
     ' 2. Slides iteration
@@ -757,6 +954,8 @@ Function ProcessPresentation(pres)
     Dim curShp, shpType, shpText, tblMd
     Dim curConn, beginName, endName, beginArrow, endArrow, dir
     Dim cmtCount, ci, cmt, cmtAuthor, cmtText
+    Dim repCount, ri, rep, repAuthor, repText
+    Dim shpName, shpL, shpT, shpW, shpH
 
     For sIdx = 1 To totalSlides
         Set sld = pres.Slides(sIdx)
@@ -814,8 +1013,17 @@ Function ProcessPresentation(pres)
             For i = 0 To numShapes - 1
                 Set curShp = shapeList(i)
                 shpType = GetShapeTypeName(curShp)
+                shpName = "Shape"
+                shpL = 0: shpT = 0: shpW = 0: shpH = 0
+                On Error Resume Next
+                shpName = curShp.Name
+                shpL = curShp.Left
+                shpT = curShp.Top
+                shpW = curShp.Width
+                shpH = curShp.Height
+                On Error GoTo 0
 
-                sb.AppendLine "      - name: """ & EscapeYamlString(curShp.Name) & """"
+                sb.AppendLine "      - name: """ & EscapeYamlString(shpName) & """"
                 sb.AppendLine "        type: """ & EscapeYamlString(shpType) & """"
 
                 If shpType = "Table" And curShp.HasTable Then
@@ -834,10 +1042,10 @@ Function ProcessPresentation(pres)
                     End If
                 End If
 
-                sb.AppendLine "        left: " & FormatCoord(curShp.Left)
-                sb.AppendLine "        top: " & FormatCoord(curShp.Top)
-                sb.AppendLine "        width: " & FormatCoord(curShp.Width)
-                sb.AppendLine "        height: " & FormatCoord(curShp.Height)
+                sb.AppendLine "        left: " & FormatCoord(shpL)
+                sb.AppendLine "        top: " & FormatCoord(shpT)
+                sb.AppendLine "        width: " & FormatCoord(shpW)
+                sb.AppendLine "        height: " & FormatCoord(shpH)
             Next
         End If
 
@@ -905,6 +1113,29 @@ Function ProcessPresentation(pres)
                     sb.AppendLine "        text: " & FormatBlockScalar(cmtText, "          ")
                 Else
                     sb.AppendLine "        text: """ & EscapeYamlString(cmtText) & """"
+                End If
+
+                ' Check threaded replies
+                repCount = 0
+                On Error Resume Next
+                repCount = cmt.Replies.Count
+                On Error GoTo 0
+                If repCount > 0 Then
+                    For ri = 1 To repCount
+                        Set rep = cmt.Replies(ri)
+                        repAuthor = ""
+                        repText = ""
+                        On Error Resume Next
+                        repAuthor = rep.Author
+                        repText = CleanPptText(rep.Text)
+                        On Error GoTo 0
+                        sb.AppendLine "      - author: """ & EscapeYamlString(repAuthor) & """"
+                        If InStr(repText, vbLf) > 0 Then
+                            sb.AppendLine "        text: " & FormatBlockScalar(repText, "          ")
+                        Else
+                            sb.AppendLine "        text: """ & EscapeYamlString(repText) & """"
+                        End If
+                    Next
                 End If
             Next
         End If
@@ -976,7 +1207,7 @@ Sub CollectDirectoryFiles(fso, folder, ByRef files(), ByRef count)
         End If
     Next
     For Each subF In folder.SubFolders
-        If Left(subF.Name, 1) <> "." Then
+        If Left(subF.Name, 1) <> "." And Left(subF.Name, 2) <> "~$" And Left(subF.Name, 2) <> ".~" Then
             CollectDirectoryFiles fso, subF, files, count
         End If
     Next
@@ -1031,6 +1262,11 @@ Sub Main()
     End If
     On Error GoTo 0
 
+    On Error Resume Next
+    pptApp.DisplayAlerts = 1 ' ppAlertsNone
+    pptApp.AutomationSecurity = 3 ' msoAutomationSecurityForceDisable
+    On Error GoTo 0
+
     Dim exitCode
     exitCode = 0
 
@@ -1039,6 +1275,19 @@ Sub Main()
     isDirectory = fso.FolderExists(inputArg)
 
     If isDirectory Then
+        If isOutputSpecified Then
+            If fso.FileExists(outputArg) Then
+                WScript.StdErr.WriteLine "Error: Target output must be a directory when input is a directory: " & outputArg
+                If Not appWasRunning Then
+                    On Error Resume Next
+                    If pptApp.Presentations.Count = 0 Then pptApp.Quit
+                    On Error GoTo 0
+                End If
+                Set pptApp = Nothing
+                WScript.Quit 1
+            End If
+        End If
+
         ' Directory Processing Mode
         Dim files(), fileCount
         ReDim files(63)
