@@ -6,7 +6,7 @@
 
 The core conversion scripts are located under `skills/office2prompt/scripts/`:
 
-- `excel2prompt.vbs`: Converts Excel workbooks (`.xlsx`, `.xlsx`, `.xls`) into structured text/markdown tables.
+- `excel2prompt.vbs`: Converts Excel workbooks (`.xlsx`, `.xlsm`, `.xls`) into structured text/markdown tables.
 - `ppt2prompt.vbs`: Converts PowerPoint presentations (`.pptx`, `.pptm`, `.ppt`) into structured slide-by-slide text/markdown.
 - `word2prompt.vbs`: Converts Word documents (`.docx`, `.docm`, `.doc`) into clean structured markdown/text.
 
@@ -71,17 +71,51 @@ The core conversion scripts are located under `skills/office2prompt/scripts/`:
     - Output format:
       - **Single File Input**: Print the file name, followed by a newline, then the YAML content.
       - **Directory Input**: Print the relative file path relative to `<input>`, followed by a newline, then the YAML content for each processed document.
+    - **No Image Export**: In stdout mode, nothing is written to disk. Picture/chart shapes are still emitted with their metadata, but without an `image` block (see [4.6](#46-image--chart-export)).
   - **Specified**:
     - **Single File Input**: Write the YAML output directly to the specified file path.
     - **Directory Input**: If `<input>` is a directory, `[output]` must also be a directory. Replicate the source directory structure within `[output]` and save each converted file by appending `.txt` to the original file name (e.g., `<original_file_name>.txt`).
+    - **Automatic Image Export**: Pictures and charts are automatically exported as PNG files into an assets directory next to each YAML file (see [4.6](#46-image--chart-export)).
 - **Exit Codes & Diagnostics**:
   - Return standard exit codes (`0` for success, non-zero for errors) with descriptive error messages written to `WScript.StdErr`.
 
 ### 4.5. Output Format Specifications
 
-- **Word**: See [word_output_format.md](docs/word_output_format.md) for page-by-page YAML schema, shape coordinates, connections, markdown table representations, footnotes, and comments.
-- **PowerPoint**: See [ppt_output_format.md](docs/ppt_output_format.md) for slide-by-slide YAML schema, layout types, speaker notes, shape coordinates, connections, and comments.
-- **Excel**: See [excel_output_format.md](docs/excel_output_format.md) for sheet-by-sheet 2D array cell address mapping (`A1: value`), used range bounds, and shapes/charts.
+- **Word**: See [word_output_format.md](docs/word_output_format.md) for page-by-page YAML schema, shape coordinates, connections, markdown table representations, inline/floating images, footnotes, and comments.
+- **PowerPoint**: See [ppt_output_format.md](docs/ppt_output_format.md) for slide-by-slide YAML schema, layout types, speaker notes, shape coordinates, images, connections, and comments.
+- **Excel**: See [excel_output_format.md](docs/excel_output_format.md) for sheet-by-sheet 2D array cell address mapping (`A1: value`), used range bounds, shapes/charts with cell anchors, and images.
+
+### 4.6. Image & Chart Export
+
+- **Activation**: Image export is enabled automatically **if and only if** `[output]` is specified. In stdout mode, no files are written and the `image` block is omitted (all other shape metadata is still emitted).
+- **Output Format**: All exported images are **PNG**, regardless of the original embedded format (JPEG, GIF, BMP, TIFF, EMF, WMF, ...), to maximize LLM compatibility.
+- **Assets Directory**:
+  - Located next to the YAML file, named after the YAML file with its last extension replaced by `.assets`:
+    - Single file: `out/result.yaml` → `out/result.assets/`
+    - Directory mode: `out/sub/report.docx.txt` → `out/sub/report.docx.assets/`
+  - Created only when at least one image is exported (no empty directories).
+  - Before exporting, delete stale `*.png` files previously generated in that directory so re-runs are reproducible.
+- **File Naming**: `<scope><NN>_<MM>.png` (zero-padded, at least 2 digits each):
+  - `<scope><NN>`: `page03` (Word), `slide05` (PowerPoint), `sheet02` (Excel, by sheet index, never by sheet name).
+  - `<MM>`: 1-based sequence within the scope, following the order in which the images appear in the YAML output (pictures nested in groups continue the same sequence).
+  - Never use shape names in file names (they may be duplicated or contain illegal characters).
+- **Relative References**: `image.file` is a path relative to the directory containing the YAML file, always using forward slashes (`/`), so it can be used directly as a Markdown image link.
+- **Scope**:
+  - **Included**: pictures (`msoPicture`), linked pictures (`msoLinkedPicture`), placeholders containing a picture or chart, charts (`msoChart` / `HasChart`), Word inline pictures and charts (`InlineShapes`), and pictures/charts nested inside groups.
+  - **Excluded**: shapes with picture fills, slide master/layout graphics, Word header/footer images, Excel in-cell images ("Place in Cell" / `IMAGE()`), SmartArt (text is already extracted), and OLE objects.
+- **Recommended Export Techniques** (no external dependencies beyond built-in Windows components):
+
+  | Application | Pictures | Charts |
+  |---|---|---|
+  | PowerPoint | `Shape.Export path, ppShapeFormatPNG` (renders as displayed, no clipboard) | `Shape.Export path, ppShapeFormatPNG` |
+  | Excel | `Shape.CopyPicture` → paste into a temporary `ChartObject` → `Chart.Export path, "PNG"` → delete the temporary chart | `ChartObject.Chart.Export path, "PNG"` |
+  | Word | Extract the original bytes from `InlineShape.Range.WordOpenXML` / `Shape.Anchor.WordOpenXML` (`pkg:binaryData`, Base64-decoded via `MSXML2.DOMDocument` `bin.base64`; floating shapes matched by `wp:docPr/@name`). PNG is written as-is; JPEG/GIF/BMP/TIFF are converted via `WIA.ImageProcess` (`Convert` filter); EMF/WMF are converted via built-in PowerShell + `System.Drawing` as a last resort. | `InlineShape.Chart.Export path, "PNG"` / `Shape.Chart.Export path, "PNG"` |
+
+- **Side-Effect Rules**:
+  - **Never modify the source document.** Excel's temporary chart must be created in a separate hidden temporary workbook (`Workbooks.Add`) that is closed with `SaveChanges = False`, never inside the user's workbook.
+  - **Clipboard**: Excel picture export overwrites the user's clipboard. This is an accepted, documented side effect. Clipboard operations must be retried (e.g., up to 3 attempts with a short `WScript.Sleep`) because the clipboard can be transiently locked.
+  - Temporary files (e.g., in `%TEMP%`) must be deleted after conversion, including on error paths.
+- **Failure Handling**: A failed image export must never abort the document. Omit `image.file`, emit `image.export_error: "<message>"`, write a warning to `WScript.StdErr`, and continue. The exit code stays `0` as long as the YAML output is written successfully.
 
 ## 5. Temporary Scripts & Testing Automation (Python)
 
