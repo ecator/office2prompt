@@ -319,6 +319,8 @@ Function GetShapeTypeName(shp)
             GetShapeTypeName = "TextBox"
         Case 13 ' msoPicture
             GetShapeTypeName = "Picture"
+        Case 11 ' msoLinkedPicture
+            GetShapeTypeName = "LinkedPicture"
         Case 6 ' msoGroup
             GetShapeTypeName = "Group"
         Case 19 ' msoTable
@@ -493,7 +495,7 @@ Function ExtractShapeText(shp)
         Next
         txt = grpTxt
     End If
-    If txt = "" Then
+    If txt = "" And shpTypeVal <> 13 And shpTypeVal <> 11 Then
         On Error Resume Next
         txt = shp.AlternativeText
         If Err.Number <> 0 Then Err.Clear: txt = ""
@@ -653,12 +655,351 @@ Sub SafeStdOutWriteLine(text)
 End Sub
 
 ' ------------------------------------------------------------------------------
+' Image / Chart Export & Shape Serialization
+' ------------------------------------------------------------------------------
+
+Dim g_App, g_Fso, g_AssetsDir, g_AssetsName, g_ImgSeq, g_ExportEnabled
+Dim g_TempWb, g_PrevActiveWb
+
+Sub InitImageExport(app, yamlPath)
+    Set g_App = app
+    Set g_Fso = CreateObject("Scripting.FileSystemObject")
+    g_ExportEnabled = (yamlPath <> "")
+    g_AssetsDir = ""
+    g_AssetsName = ""
+    Set g_TempWb = Nothing
+    Set g_PrevActiveWb = Nothing
+    g_ImgSeq = 0
+    If Not g_ExportEnabled Then Exit Sub
+    Dim yamlAbs
+    yamlAbs = g_Fso.GetAbsolutePathName(yamlPath)
+    g_AssetsName = g_Fso.GetBaseName(yamlAbs) & ".assets"
+    g_AssetsDir = g_Fso.BuildPath(g_Fso.GetParentFolderName(yamlAbs), g_AssetsName)
+    ' Delete stale PNG files from a previous run
+    On Error Resume Next
+    If g_Fso.FolderExists(g_AssetsDir) Then
+        Dim f
+        For Each f In g_Fso.GetFolder(g_AssetsDir).Files
+            If LCase(g_Fso.GetExtensionName(f.Name)) = "png" Then f.Delete True
+        Next
+    End If
+    Err.Clear
+    On Error GoTo 0
+    RemoveAssetsDirIfEmpty
+End Sub
+
+Sub RemoveAssetsDirIfEmpty()
+    If g_AssetsDir = "" Then Exit Sub
+    On Error Resume Next
+    If g_Fso.FolderExists(g_AssetsDir) Then
+        Dim fld
+        Set fld = g_Fso.GetFolder(g_AssetsDir)
+        If fld.Files.Count = 0 And fld.SubFolders.Count = 0 Then g_Fso.DeleteFolder g_AssetsDir, True
+    End If
+    Err.Clear
+    On Error GoTo 0
+End Sub
+
+Sub FinishImageExport()
+    CleanupTempWorkbook
+    RemoveAssetsDirIfEmpty
+End Sub
+
+Sub CleanupTempWorkbook()
+    On Error Resume Next
+    If Not g_TempWb Is Nothing Then
+        g_TempWb.Close False
+        Err.Clear
+    End If
+    Set g_TempWb = Nothing
+    If Not g_PrevActiveWb Is Nothing Then
+        g_PrevActiveWb.Activate
+        Err.Clear
+    End If
+    Set g_PrevActiveWb = Nothing
+    On Error GoTo 0
+End Sub
+
+Function EnsureTempWorkbook()
+    EnsureTempWorkbook = False
+    If Not IsEmpty(g_TempWb) Then
+        If Not g_TempWb Is Nothing Then
+            EnsureTempWorkbook = True
+            Exit Function
+        End If
+    End If
+    On Error Resume Next
+    Set g_PrevActiveWb = Nothing
+    Set g_PrevActiveWb = g_App.ActiveWorkbook
+    Err.Clear
+    Set g_TempWb = g_App.Workbooks.Add
+    If Err.Number <> 0 Or g_TempWb Is Nothing Then
+        Err.Clear
+        Set g_TempWb = Nothing
+        On Error GoTo 0
+        Exit Function
+    End If
+    ' Note: the temporary window must stay visible, otherwise pasted pictures render blank.
+    Err.Clear
+    On Error GoTo 0
+    EnsureTempWorkbook = True
+End Function
+
+' Exports a picture via a temporary chart in the temporary workbook.
+Function ExportViaTempChart(shp, fullPath, ByRef errDetail)
+    ExportViaTempChart = False
+    Dim w, h, co, ch, attempt, pasted, pic
+    If Not EnsureTempWorkbook() Then
+        errDetail = "Unable to create temporary workbook"
+        Exit Function
+    End If
+    On Error Resume Next
+    w = CDbl(shp.Width)
+    h = CDbl(shp.Height)
+    If Err.Number <> 0 Or w <= 0 Or h <= 0 Then
+        errDetail = "Invalid shape size"
+        Err.Clear
+        On Error GoTo 0
+        Exit Function
+    End If
+    Set co = g_TempWb.Worksheets(1).ChartObjects.Add(0, 0, w, h)
+    If Err.Number <> 0 Then
+        errDetail = "Unable to create temporary chart: " & Err.Description
+        Err.Clear
+        On Error GoTo 0
+        Exit Function
+    End If
+    Set ch = co.Chart
+    ch.ChartArea.Format.Fill.Visible = 0
+    ch.ChartArea.Format.Line.Visible = 0
+    Err.Clear
+    pasted = False
+    For attempt = 1 To 3
+        Err.Clear
+        shp.CopyPicture 1, -4147 ' xlScreen, xlPicture
+        If Err.Number = 0 Then
+            ch.Paste
+            If Err.Number = 0 Then
+                pasted = True
+                Exit For
+            End If
+        End If
+        errDetail = Err.Description
+        Err.Clear
+        WScript.Sleep 300
+    Next
+    If pasted Then
+        Set pic = Nothing
+        Set pic = ch.Shapes(1)
+        If Not pic Is Nothing Then
+            pic.Left = 0
+            pic.Top = 0
+            pic.Width = ch.ChartArea.Width
+            pic.Height = ch.ChartArea.Height
+        End If
+        Err.Clear
+        ch.Export fullPath, "PNG"
+        If Err.Number <> 0 Then
+            errDetail = Err.Description
+            Err.Clear
+        End If
+        If g_Fso.FileExists(fullPath) Then ExportViaTempChart = True
+    End If
+    co.Delete
+    Err.Clear
+    On Error GoTo 0
+End Function
+
+' Exports a picture/chart shape to the assets directory.
+Function ExportShapeImage(shp, kind, sheetIdx, seq, ByRef relFile, ByRef errMsg)
+    ExportShapeImage = False
+    relFile = ""
+    errMsg = ""
+    Dim fname, fullPath, ok, detail
+    fname = "sheet" & Right("0" & sheetIdx, 2) & "_" & Right("0" & seq, 2) & ".png"
+    CreateFolderRecursive g_Fso, g_AssetsDir
+    fullPath = g_Fso.BuildPath(g_AssetsDir, fname)
+    On Error Resume Next
+    If g_Fso.FileExists(fullPath) Then g_Fso.DeleteFile fullPath, True
+    Err.Clear
+    ok = False
+    detail = ""
+    If kind = "Chart" Then
+        shp.Chart.Export fullPath, "PNG"
+        If Err.Number <> 0 Then
+            detail = Err.Description
+            Err.Clear
+        End If
+        ok = g_Fso.FileExists(fullPath)
+    End If
+    On Error GoTo 0
+    If Not ok Then ok = ExportViaTempChart(shp, fullPath, detail)
+    If ok Then
+        relFile = g_AssetsName & "/" & fname
+        ExportShapeImage = True
+    Else
+        If detail = "" Then detail = "Export failed"
+        errMsg = StripWhitespace(StripControlChars(NormalizeNewlines(detail)))
+        errMsg = Replace(errMsg, vbLf, " ")
+        On Error Resume Next
+        If g_Fso.FileExists(fullPath) Then g_Fso.DeleteFile fullPath, True
+        On Error GoTo 0
+    End If
+End Function
+
+Function GetCellAnchor(shp, which)
+    Dim addr
+    addr = ""
+    On Error Resume Next
+    If which = 0 Then
+        addr = shp.TopLeftCell.Address(False, False)
+    Else
+        addr = shp.BottomRightCell.Address(False, False)
+    End If
+    If Err.Number <> 0 Then
+        Err.Clear
+        addr = ""
+    End If
+    On Error GoTo 0
+    GetCellAnchor = addr
+End Function
+
+Function SafeShapeCoord(shp, propName)
+    Dim v
+    v = 0
+    On Error Resume Next
+    Select Case propName
+        Case "Left": v = shp.Left
+        Case "Top": v = shp.Top
+        Case "Width": v = shp.Width
+        Case "Height": v = shp.Height
+    End Select
+    If Err.Number <> 0 Then
+        Err.Clear
+        v = 0
+    End If
+    On Error GoTo 0
+    SafeShapeCoord = FormatCoord(v)
+End Function
+
+Function GetLinkSource(shp)
+    Dim src
+    src = ""
+    On Error Resume Next
+    src = shp.LinkFormat.SourceFullName
+    If Err.Number <> 0 Then Err.Clear: src = ""
+    If src = "" Then
+        src = shp.DrawingObject.Formula
+        If Err.Number <> 0 Then Err.Clear: src = ""
+    End If
+    On Error GoTo 0
+    GetLinkSource = src
+End Function
+
+Sub AppendTextField(sb, indent, key, txt)
+    If txt = "" Then Exit Sub
+    If InStr(txt, vbLf) > 0 Then
+        sb.AppendLine indent & key & ": " & FormatBlockScalar(txt, indent & "  ")
+    Else
+        sb.AppendLine indent & key & ": """ & EscapeYamlString(txt) & """"
+    End If
+End Sub
+
+Function IsImageKind(kind)
+    IsImageKind = (kind = "Picture" Or kind = "LinkedPicture" Or kind = "Chart")
+End Function
+
+' Serializes one shape as a YAML list item. bullet is the indentation of the "- ".
+Sub EmitShape(sb, shp, bullet, sheetIdx)
+    Dim fi, kind, shpText, altText, v, relFile, errMsg, nm
+    fi = bullet & "  "
+    kind = GetShapeTypeName(shp)
+    shpText = ExtractShapeText(shp)
+    nm = ""
+    On Error Resume Next
+    nm = shp.Name
+    If Err.Number <> 0 Then Err.Clear
+    On Error GoTo 0
+
+    sb.AppendLine bullet & "- name: """ & EscapeYamlString(nm) & """"
+    sb.AppendLine fi & "type: """ & EscapeYamlString(kind) & """"
+    AppendTextField sb, fi, "text", shpText
+    If IsImageKind(kind) Then
+        altText = ""
+        On Error Resume Next
+        altText = shp.AlternativeText
+        If Err.Number <> 0 Then Err.Clear: altText = ""
+        On Error GoTo 0
+        altText = StripWhitespace(StripControlChars(NormalizeNewlines(altText)))
+        AppendTextField sb, fi, "alt_text", altText
+    End If
+    v = GetCellAnchor(shp, 0)
+    If v <> "" Then sb.AppendLine fi & "top_left_cell: """ & v & """"
+    v = GetCellAnchor(shp, 1)
+    If v <> "" Then sb.AppendLine fi & "bottom_right_cell: """ & v & """"
+    sb.AppendLine fi & "left: " & SafeShapeCoord(shp, "Left")
+    sb.AppendLine fi & "top: " & SafeShapeCoord(shp, "Top")
+    sb.AppendLine fi & "width: " & SafeShapeCoord(shp, "Width")
+    sb.AppendLine fi & "height: " & SafeShapeCoord(shp, "Height")
+
+    If IsImageKind(kind) And g_ExportEnabled Then
+        g_ImgSeq = g_ImgSeq + 1
+        sb.AppendLine fi & "image:"
+        If ExportShapeImage(shp, kind, sheetIdx, g_ImgSeq, relFile, errMsg) Then
+            sb.AppendLine fi & "  file: """ & EscapeYamlString(relFile) & """"
+        Else
+            sb.AppendLine fi & "  export_error: """ & EscapeYamlString(errMsg) & """"
+            WScript.StdErr.WriteLine "Warning: Failed to export image for shape '" & nm & "' on sheet " & sheetIdx & ": " & errMsg
+        End If
+        If kind = "LinkedPicture" Then
+            v = GetLinkSource(shp)
+            If v <> "" Then sb.AppendLine fi & "  link_source: """ & EscapeYamlString(v) & """"
+        End If
+    End If
+
+    If kind = "Group" Then
+        Dim sbImg
+        Set sbImg = New StringBuilder
+        EmitGroupImages sbImg, shp, fi & "  ", sheetIdx
+        If sbImg.ToString() <> "" Then
+            sb.AppendLine fi & "images:"
+            sb.Append sbImg.ToString()
+        End If
+    End If
+End Sub
+
+Sub EmitGroupImages(sb, grp, bullet, sheetIdx)
+    Dim cnt, g, item, kind
+    cnt = 0
+    On Error Resume Next
+    cnt = grp.GroupItems.Count
+    If Err.Number <> 0 Then Err.Clear: cnt = 0
+    On Error GoTo 0
+    For g = 1 To cnt
+        Set item = Nothing
+        On Error Resume Next
+        Set item = grp.GroupItems(g)
+        If Err.Number <> 0 Then Err.Clear: Set item = Nothing
+        On Error GoTo 0
+        If Not item Is Nothing Then
+            kind = GetShapeTypeName(item)
+            If IsImageKind(kind) Then
+                EmitShape sb, item, bullet, sheetIdx
+            ElseIf kind = "Group" Then
+                EmitGroupImages sb, item, bullet, sheetIdx
+            End If
+        End If
+    Next
+End Sub
+
+' ------------------------------------------------------------------------------
 ' Core Extraction & Serialization
 ' ------------------------------------------------------------------------------
 
-Function ProcessWorkbook(wb)
+Function ProcessWorkbook(wb, yamlPath)
     Dim sb
     Set sb = New StringBuilder
+    InitImageExport wb.Application, yamlPath
 
     ' 1. Document properties
     Dim title, author
@@ -703,6 +1044,7 @@ Function ProcessWorkbook(wb)
 
         sb.AppendLine "  - name: """ & EscapeYamlString(ws.Name) & """"
         sb.AppendLine "    index: " & sIdx
+        g_ImgSeq = 0
 
         urAddr = "A1"
         On Error Resume Next
@@ -793,22 +1135,7 @@ Function ProcessWorkbook(wb)
             sb.AppendLine "    shapes:"
             For i = 0 To numShapes - 1
                 Set curShp = shapeList(i)
-                shpType = GetShapeTypeName(curShp)
-                shpText = ExtractShapeText(curShp)
-
-                sb.AppendLine "      - name: """ & EscapeYamlString(curShp.Name) & """"
-                sb.AppendLine "        type: """ & EscapeYamlString(shpType) & """"
-                If shpText <> "" Then
-                    If InStr(shpText, vbLf) > 0 Then
-                        sb.AppendLine "        text: " & FormatBlockScalar(shpText, "          ")
-                    Else
-                        sb.AppendLine "        text: """ & EscapeYamlString(shpText) & """"
-                    End If
-                End If
-                sb.AppendLine "        left: " & FormatCoord(curShp.Left)
-                sb.AppendLine "        top: " & FormatCoord(curShp.Top)
-                sb.AppendLine "        width: " & FormatCoord(curShp.Width)
-                sb.AppendLine "        height: " & FormatCoord(curShp.Height)
+                EmitShape sb, curShp, "      ", sIdx
             Next
         End If
 
@@ -855,6 +1182,7 @@ Function ProcessWorkbook(wb)
         End If
     Next
 
+    FinishImageExport
     ProcessWorkbook = sb.ToString()
 End Function
 
@@ -1016,15 +1344,19 @@ Sub Main()
 
             If Not wb Is Nothing Then
                 On Error Resume Next
-                yamlOutput = ProcessWorkbook(wb)
+                targetFile = ""
+                If isOutputSpecified Then
+                    targetFile = fso.BuildPath(outputArg, relPath & ".txt")
+                    EnsureParentFolderExists fso, targetFile
+                End If
+                yamlOutput = ProcessWorkbook(wb, targetFile)
+                CleanupTempWorkbook
                 If Err.Number <> 0 Then
                     WScript.StdErr.WriteLine "Error: Failed to process workbook: " & filePath & " (" & Err.Description & ")"
                     Err.Clear
                     exitCode = 1
                 Else
                     If isOutputSpecified Then
-                        targetFile = fso.BuildPath(outputArg, relPath & ".txt")
-                        EnsureParentFolderExists fso, targetFile
                         WriteUtf8File targetFile, yamlOutput
                     Else
                         SafeStdOutWriteLine relPath
@@ -1103,20 +1435,23 @@ Sub Main()
         End If
 
         ' Convert workbook
-        Dim singleYaml
+        Dim singleYaml, targetSingleOut
+        targetSingleOut = ""
+        If isOutputSpecified Then
+            targetSingleOut = outputArg
+            If fso.FolderExists(outputArg) Then
+                targetSingleOut = fso.BuildPath(outputArg, fso.GetFileName(targetWb.Name) & ".txt")
+            End If
+            EnsureParentFolderExists fso, targetSingleOut
+        End If
         On Error Resume Next
-        singleYaml = ProcessWorkbook(targetWb)
+        singleYaml = ProcessWorkbook(targetWb, targetSingleOut)
+        CleanupTempWorkbook
         If Err.Number <> 0 Then
             WScript.StdErr.WriteLine "Error: Failed to extract workbook content (" & Err.Description & ")"
             exitCode = 1
         Else
             If isOutputSpecified Then
-                Dim targetSingleOut
-                targetSingleOut = outputArg
-                If fso.FolderExists(outputArg) Then
-                    targetSingleOut = fso.BuildPath(outputArg, fso.GetFileName(targetWb.Name) & ".txt")
-                End If
-                EnsureParentFolderExists fso, targetSingleOut
                 WriteUtf8File targetSingleOut, singleYaml
             Else
                 SafeStdOutWriteLine targetWb.Name

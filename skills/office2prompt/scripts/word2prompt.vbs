@@ -260,7 +260,7 @@ Function GetShapeTypeName(shp)
             GetShapeTypeName = "Chart"
         Case 17 ' msoTextBox
             GetShapeTypeName = "TextBox"
-        Case 13 ' msoPicture
+        Case 13, 11 ' msoPicture, msoLinkedPicture
             GetShapeTypeName = "Picture"
         Case 6 ' msoGroup
             GetShapeTypeName = "Group"
@@ -524,6 +524,807 @@ Sub SafeStdOutWriteLine(text)
 End Sub
 
 ' ------------------------------------------------------------------------------
+' Image & Chart Export Support
+' ------------------------------------------------------------------------------
+
+Const PKG_NS = "xmlns:pkg='http://schemas.microsoft.com/office/2006/xmlPackage' xmlns:wp='http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing' xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main' xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:pic='http://schemas.openxmlformats.org/drawingml/2006/picture' xmlns:rel='http://schemas.openxmlformats.org/package/2006/relationships' xmlns:v='urn:schemas-microsoft-com:vml'"
+
+Dim g_ExportEnabled, g_AssetsDirName, g_AssetsDirPath, g_AssetsReady
+Dim g_ImgSeq, g_TempFiles, g_InlineInfo, g_PageInlineKeys, g_PageInlineCount
+Dim g_Fso
+
+Sub InitImageExport(yamlPath)
+    Dim absYaml, yamlName, dotPos
+    If IsEmpty(g_Fso) Then Set g_Fso = CreateObject("Scripting.FileSystemObject")
+    If IsEmpty(g_TempFiles) Then Set g_TempFiles = CreateObject("Scripting.Dictionary")
+    Set g_InlineInfo = CreateObject("Scripting.Dictionary")
+    g_PageInlineCount = 0
+    ReDim g_PageInlineKeys(15)
+    g_AssetsReady = False
+    g_ImgSeq = 0
+    g_ExportEnabled = (yamlPath <> "")
+    If g_ExportEnabled Then
+        absYaml = g_Fso.GetAbsolutePathName(yamlPath)
+        yamlName = g_Fso.GetFileName(absYaml)
+        dotPos = InStrRev(yamlName, ".")
+        If dotPos > 1 Then yamlName = Left(yamlName, dotPos - 1)
+        g_AssetsDirName = yamlName & ".assets"
+        g_AssetsDirPath = g_Fso.BuildPath(g_Fso.GetParentFolderName(absYaml), g_AssetsDirName)
+        If g_Fso.FolderExists(g_AssetsDirPath) Then
+            Dim staleFile, staleFolder
+            On Error Resume Next
+            Set staleFolder = g_Fso.GetFolder(g_AssetsDirPath)
+            For Each staleFile In staleFolder.Files
+                If LCase(g_Fso.GetExtensionName(staleFile.Name)) = "png" Then staleFile.Delete True
+            Next
+            Err.Clear
+            On Error GoTo 0
+            g_AssetsReady = True
+        End If
+    End If
+End Sub
+
+Sub FinishImageExport()
+    If Not g_ExportEnabled Or g_AssetsDirPath = "" Then Exit Sub
+    Dim fld
+    On Error Resume Next
+    If g_Fso.FolderExists(g_AssetsDirPath) Then
+        Set fld = g_Fso.GetFolder(g_AssetsDirPath)
+        If fld.Files.Count = 0 And fld.SubFolders.Count = 0 Then g_Fso.DeleteFolder g_AssetsDirPath, True
+    End If
+    Err.Clear
+    On Error GoTo 0
+End Sub
+
+Function PadTwo(n)
+    If n < 10 Then
+        PadTwo = "0" & CStr(n)
+    Else
+        PadTwo = CStr(n)
+    End If
+End Function
+
+Function NewTempPath(ext)
+    Dim p
+    p = g_Fso.BuildPath(g_Fso.GetSpecialFolder(2).Path, "w2p_" & g_Fso.GetTempName() & ext)
+    g_TempFiles(p) = 1
+    NewTempPath = p
+End Function
+
+Sub DeleteTempFile(p)
+    On Error Resume Next
+    If g_Fso.FileExists(p) Then g_Fso.DeleteFile p, True
+    If g_TempFiles.Exists(p) Then g_TempFiles.Remove p
+    Err.Clear
+    On Error GoTo 0
+End Sub
+
+Sub CleanupTempFiles()
+    If IsEmpty(g_TempFiles) Then Exit Sub
+    Dim keys, k
+    On Error Resume Next
+    keys = g_TempFiles.Keys
+    For k = 0 To UBound(keys)
+        If g_Fso.FileExists(keys(k)) Then g_Fso.DeleteFile keys(k), True
+    Next
+    g_TempFiles.RemoveAll
+    Err.Clear
+    On Error GoTo 0
+End Sub
+
+Function EnsureAssetsDir()
+    EnsureAssetsDir = True
+    If g_AssetsReady Then Exit Function
+    Dim f, folder
+    On Error Resume Next
+    CreateFolderRecursive g_Fso, g_AssetsDirPath
+    If Not g_Fso.FolderExists(g_AssetsDirPath) Then
+        EnsureAssetsDir = False
+        On Error GoTo 0
+        Exit Function
+    End If
+    Set folder = g_Fso.GetFolder(g_AssetsDirPath)
+    For Each f In folder.Files
+        If LCase(g_Fso.GetExtensionName(f.Name)) = "png" Then f.Delete True
+    Next
+    Err.Clear
+    On Error GoTo 0
+    g_AssetsReady = True
+End Function
+
+Sub WriteBinaryFile(path, bytes)
+    Dim st
+    Set st = CreateObject("ADODB.Stream")
+    st.Type = 1
+    st.Open
+    st.Write bytes
+    st.SaveToFile path, 2
+    st.Close
+    Set st = Nothing
+End Sub
+
+Function ReadBinaryFile(path)
+    Dim st
+    Set st = CreateObject("ADODB.Stream")
+    st.Type = 1
+    st.Open
+    st.LoadFromFile path
+    ReadBinaryFile = st.Read
+    st.Close
+    Set st = Nothing
+End Function
+
+Function LoadPackageXml(xmlStr)
+    Dim dom
+    Set LoadPackageXml = Nothing
+    On Error Resume Next
+    Set dom = CreateObject("MSXML2.DOMDocument.6.0")
+    dom.async = False
+    dom.validateOnParse = False
+    dom.resolveExternals = False
+    dom.setProperty "SelectionLanguage", "XPath"
+    dom.setProperty "SelectionNamespaces", PKG_NS
+    If dom.loadXML(xmlStr) Then
+        Set LoadPackageXml = dom
+    End If
+    Err.Clear
+    On Error GoTo 0
+End Function
+
+Function GetDocPrName(dom)
+    GetDocPrName = ""
+    If dom Is Nothing Then Exit Function
+    Dim n
+    On Error Resume Next
+    Set n = dom.selectSingleNode("//wp:docPr")
+    If Not n Is Nothing Then GetDocPrName = CStr(n.getAttribute("name"))
+    Err.Clear
+    On Error GoTo 0
+End Function
+
+' Loads the WordOpenXML DOM for an InlineShape. On pages after a page break or
+' inside table cells, s.Range.WordOpenXML can return an empty package, so we
+' fall back to a 1-char right-expanded range (where s is still the first
+' wp:docPr) or the enclosing paragraph range (matched by inline shape ordinal).
+Function LoadInlineShapeDom(doc, s, ByRef outName)
+    Dim xmlStr, dom, st, en, docEnd, nodes, pRng, pShapes, pi, ordIdx
+    Set LoadInlineShapeDom = Nothing
+    outName = ""
+    On Error Resume Next
+    xmlStr = s.Range.WordOpenXML
+    Err.Clear
+    On Error GoTo 0
+    If xmlStr <> "" Then
+        Set dom = LoadPackageXml(xmlStr)
+        If Not dom Is Nothing Then
+            outName = GetDocPrName(dom)
+            If outName <> "" Or Not dom.selectSingleNode("//a:blip/@r:embed | //v:imagedata/@r:id") Is Nothing Then
+                Set LoadInlineShapeDom = dom
+                Exit Function
+            End If
+        End If
+    End If
+
+    st = -1: en = -1: docEnd = 0
+    On Error Resume Next
+    st = s.Range.Start
+    en = s.Range.End
+    docEnd = doc.Range.End
+    Err.Clear
+    On Error GoTo 0
+
+    If st >= 0 And en >= st And en + 1 <= docEnd Then
+        xmlStr = ""
+        On Error Resume Next
+        xmlStr = doc.Range(st, en + 1).WordOpenXML
+        Err.Clear
+        On Error GoTo 0
+        If xmlStr <> "" Then
+            Set dom = LoadPackageXml(xmlStr)
+            If Not dom Is Nothing Then
+                outName = GetDocPrName(dom)
+                If outName <> "" Or Not dom.selectSingleNode("//a:blip/@r:embed | //v:imagedata/@r:id") Is Nothing Then
+                    Set LoadInlineShapeDom = dom
+                    Exit Function
+                End If
+            End If
+        End If
+    End If
+
+    xmlStr = ""
+    ordIdx = 0
+    On Error Resume Next
+    Set pRng = s.Range.Paragraphs(1).Range
+    Set pShapes = pRng.InlineShapes
+    For pi = 1 To pShapes.Count
+        If pShapes(pi).Range.Start = st Then
+            ordIdx = pi - 1
+            Exit For
+        End If
+    Next
+    xmlStr = pRng.WordOpenXML
+    Err.Clear
+    On Error GoTo 0
+    If xmlStr <> "" Then
+        Set dom = LoadPackageXml(xmlStr)
+        If Not dom Is Nothing Then
+            Set nodes = dom.selectNodes("//wp:docPr")
+            If Not nodes Is Nothing Then
+                If ordIdx >= 0 And ordIdx < nodes.length Then
+                    outName = CStr(nodes.item(ordIdx).getAttribute("name"))
+                End If
+            End If
+            Set LoadInlineShapeDom = dom
+        End If
+    End If
+End Function
+
+' Locates the embedded picture bytes inside a flat-OPC package (WordOpenXML).
+' Returns a byte array, or Empty when the picture has no embedded data.
+Function ExtractPictureBytes(dom, picName)
+    ExtractPictureBytes = Empty
+    If dom Is Nothing Then Exit Function
+    Dim target, n, blipAttr, rid, relNode, relTarget, partName, dataNode, b64
+
+    On Error Resume Next
+    Set target = Nothing
+    For Each n In dom.selectNodes("//wp:docPr")
+        If CStr(n.getAttribute("name")) = picName Then
+            Set target = n.parentNode
+            Exit For
+        End If
+    Next
+    If target Is Nothing Then
+        For Each n In dom.selectNodes("//pic:cNvPr")
+            If CStr(n.getAttribute("name")) = picName Then
+                Set target = n.parentNode.parentNode
+                Exit For
+            End If
+        Next
+    End If
+    If target Is Nothing Then Set target = dom.documentElement
+
+    Set blipAttr = target.selectSingleNode(".//a:blip/@r:embed")
+    If blipAttr Is Nothing Then Set blipAttr = target.selectSingleNode(".//v:imagedata/@r:id")
+    If blipAttr Is Nothing Then Set blipAttr = dom.selectSingleNode("//a:blip/@r:embed")
+    If blipAttr Is Nothing Then
+        On Error GoTo 0
+        Exit Function
+    End If
+    rid = CStr(blipAttr.nodeValue)
+
+    Set relNode = dom.selectSingleNode("//pkg:part[@pkg:name='/word/_rels/document.xml.rels']//rel:Relationship[@Id='" & rid & "']")
+    If relNode Is Nothing Then
+        On Error GoTo 0
+        Exit Function
+    End If
+    relTarget = CStr(relNode.getAttribute("Target"))
+    If Left(relTarget, 1) = "/" Then
+        partName = relTarget
+    Else
+        partName = "/word/" & relTarget
+    End If
+    Set dataNode = dom.selectSingleNode("//pkg:part[@pkg:name='" & partName & "']/pkg:binaryData")
+    If dataNode Is Nothing Then
+        On Error GoTo 0
+        Exit Function
+    End If
+    Set b64 = dom.createElement("b64")
+    b64.dataType = "bin.base64"
+    b64.text = dataNode.text
+    ExtractPictureBytes = b64.nodeTypedValue
+    If Err.Number <> 0 Then
+        Err.Clear
+        ExtractPictureBytes = Empty
+    End If
+    On Error GoTo 0
+End Function
+
+' Returns the lowercase hex of the leading bytes. VBScript cannot index the
+' Byte() arrays returned by COM directly, so MSXML bin.hex is used instead.
+Function BytesToHexHead(bytes)
+    Dim dom, el
+    BytesToHexHead = ""
+    On Error Resume Next
+    Set dom = CreateObject("MSXML2.DOMDocument.6.0")
+    Set el = dom.createElement("hx")
+    el.dataType = "bin.hex"
+    el.nodeTypedValue = bytes
+    BytesToHexHead = LCase(Left(el.text, 96))
+    Err.Clear
+    On Error GoTo 0
+End Function
+
+Function DetectImageFormat(bytes)
+    Dim h
+    DetectImageFormat = "unknown"
+    h = BytesToHexHead(bytes)
+    If Len(h) < 16 Then Exit Function
+    If Left(h, 8) = "89504e47" Then
+        DetectImageFormat = "png"
+    ElseIf Left(h, 4) = "ffd8" Then
+        DetectImageFormat = "jpg"
+    ElseIf Left(h, 6) = "474946" Then
+        DetectImageFormat = "gif"
+    ElseIf Left(h, 4) = "424d" Then
+        DetectImageFormat = "bmp"
+    ElseIf Left(h, 8) = "49492a00" Or Left(h, 8) = "4d4d002a" Then
+        DetectImageFormat = "tif"
+    ElseIf Left(h, 8) = "01000000" And Mid(h, 81, 8) = "20454d46" Then
+        DetectImageFormat = "emf"
+    ElseIf Left(h, 8) = "d7cdc69a" Or Left(h, 4) = "0100" And Mid(h, 5, 4) = "0900" Or Left(h, 4) = "0200" And Mid(h, 5, 4) = "0900" Then
+        DetectImageFormat = "wmf"
+    End If
+End Function
+
+Function ConvertWithWia(src, dst)
+    Dim img, ip, res
+    ConvertWithWia = ""
+    On Error Resume Next
+    Set img = CreateObject("WIA.ImageFile")
+    img.LoadFile src
+    Set ip = CreateObject("WIA.ImageProcess")
+    ip.Filters.Add ip.FilterInfos("Convert").FilterID
+    ip.Filters(1).Properties("FormatID").Value = "{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}"
+    Set res = ip.Apply(img)
+    If g_Fso.FileExists(dst) Then g_Fso.DeleteFile dst, True
+    res.SaveFile dst
+    If Err.Number <> 0 Then
+        ConvertWithWia = "WIA conversion failed: " & Err.Description
+        Err.Clear
+    End If
+    Set res = Nothing
+    Set ip = Nothing
+    Set img = Nothing
+    On Error GoTo 0
+End Function
+
+' Last-resort converter for EMF/WMF using built-in PowerShell + System.Drawing.
+Function ConvertMetafileToPng(src, dst)
+    Dim sh, cmd, rc, envProc
+    ConvertMetafileToPng = ""
+    On Error Resume Next
+    Set sh = CreateObject("WScript.Shell")
+    Set envProc = sh.Environment("Process")
+    envProc("O2P_SRC") = src
+    envProc("O2P_DST") = dst
+    cmd = "powershell.exe -NoProfile -NonInteractive -Command ""Add-Type -AssemblyName System.Drawing; $i=[System.Drawing.Image]::FromFile($env:O2P_SRC); try { $b=New-Object System.Drawing.Bitmap([int]$i.Width,[int]$i.Height); $g=[System.Drawing.Graphics]::FromImage($b); $g.DrawImage($i,0,0,$b.Width,$b.Height); $g.Dispose(); $b.Save($env:O2P_DST,[System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose() } finally { $i.Dispose() }"""
+    rc = sh.Run(cmd, 0, True)
+    If Err.Number <> 0 Then
+        ConvertMetafileToPng = "PowerShell conversion failed: " & Err.Description
+        Err.Clear
+    ElseIf rc <> 0 Or Not g_Fso.FileExists(dst) Then
+        ConvertMetafileToPng = "PowerShell conversion failed (exit code " & rc & ")"
+    End If
+    envProc.Remove "O2P_SRC"
+    envProc.Remove "O2P_DST"
+    Err.Clear
+    Set envProc = Nothing
+    Set sh = Nothing
+    On Error GoTo 0
+End Function
+
+' Exports a picture (inline or floating) as PNG. Returns "" on success or an error message.
+Function ExportPictureImage(shp, isInline, picName, dom, outPath)
+    Dim errMsg, bytes, linkSrc, fmt, tmpPath, xmlStr, localDom
+    errMsg = ""
+    On Error Resume Next
+    Set localDom = dom
+    If localDom Is Nothing Then
+        If isInline Then
+            xmlStr = shp.Range.WordOpenXML
+        Else
+            xmlStr = shp.Anchor.WordOpenXML
+            If Err.Number <> 0 Then
+                Err.Clear
+                xmlStr = shp.Anchor.Paragraphs(1).Range.WordOpenXML
+            End If
+        End If
+        If Err.Number <> 0 Then
+            errMsg = "Cannot read picture data: " & Err.Description
+            Err.Clear
+        Else
+            Set localDom = LoadPackageXml(xmlStr)
+        End If
+    End If
+
+    If errMsg = "" Then
+        bytes = ExtractPictureBytes(localDom, picName)
+        If Not IsArray(bytes) Then
+            linkSrc = ""
+            linkSrc = shp.LinkFormat.SourceFullName
+            Err.Clear
+            If linkSrc <> "" Then
+                If g_Fso.FileExists(linkSrc) Then bytes = ReadBinaryFile(linkSrc)
+                Err.Clear
+            End If
+            If Not IsArray(bytes) Then
+                If linkSrc <> "" Then
+                    errMsg = "Linked picture source is not accessible: " & linkSrc
+                Else
+                    errMsg = "No embedded image data found"
+                End If
+            End If
+        End If
+    End If
+
+    If errMsg = "" Then
+        fmt = DetectImageFormat(bytes)
+        If fmt = "png" Then
+            WriteBinaryFile outPath, bytes
+            If Err.Number <> 0 Then
+                errMsg = "Cannot write PNG: " & Err.Description
+                Err.Clear
+            End If
+        Else
+            If fmt = "unknown" Then fmt = "img"
+            tmpPath = NewTempPath("." & fmt)
+            WriteBinaryFile tmpPath, bytes
+            If Err.Number <> 0 Then
+                errMsg = "Cannot write temporary file: " & Err.Description
+                Err.Clear
+            Else
+                If fmt = "emf" Or fmt = "wmf" Then
+                    errMsg = ConvertMetafileToPng(tmpPath, outPath)
+                Else
+                    errMsg = ConvertWithWia(tmpPath, outPath)
+                    If errMsg <> "" And fmt = "img" Then errMsg = ConvertMetafileToPng(tmpPath, outPath)
+                End If
+            End If
+            DeleteTempFile tmpPath
+        End If
+    End If
+    Set localDom = Nothing
+    On Error GoTo 0
+    ExportPictureImage = errMsg
+End Function
+
+Function ExportChartImage(shp, outPath)
+    Dim errMsg
+    errMsg = ""
+    On Error Resume Next
+    shp.Chart.Export outPath, "PNG"
+    If Err.Number <> 0 Then
+        errMsg = "Chart export failed: " & Err.Description
+        Err.Clear
+    End If
+    ' Off-screen Word charts on later pages can yield a 0-byte export until
+    ' scrolled/selected so Word materializes the chart rendering.
+    If errMsg = "" Then
+        Dim needRetry
+        needRetry = False
+        If Not g_Fso.FileExists(outPath) Then
+            needRetry = True
+        ElseIf g_Fso.GetFile(outPath).Size = 0 Then
+            needRetry = True
+        End If
+        If needRetry Then
+            shp.Select
+            Err.Clear
+            shp.Chart.Export outPath, "PNG"
+            If Err.Number <> 0 Then
+                errMsg = "Chart export failed: " & Err.Description
+                Err.Clear
+            End If
+        End If
+    End If
+    On Error GoTo 0
+    ExportChartImage = errMsg
+End Function
+
+' Exports one picture/chart into the assets directory. Returns "" or an error message.
+' fileRel receives the YAML-relative path (forward slashes) on success.
+Function ExportImageFile(shp, isInline, isChart, picName, dom, pageNum, ByRef fileRel)
+    Dim fname, outPath, errMsg
+    fileRel = ""
+    ExportImageFile = ""
+    If Not g_ExportEnabled Then Exit Function
+    g_ImgSeq = g_ImgSeq + 1
+    fname = "page" & PadTwo(pageNum) & "_" & PadTwo(g_ImgSeq) & ".png"
+    If Not EnsureAssetsDir() Then
+        errMsg = "Cannot create assets directory"
+    Else
+        outPath = g_Fso.BuildPath(g_AssetsDirPath, fname)
+        If isChart Then
+            errMsg = ExportChartImage(shp, outPath)
+        Else
+            errMsg = ExportPictureImage(shp, isInline, picName, dom, outPath)
+        End If
+        If errMsg = "" Then
+            If Not g_Fso.FileExists(outPath) Then
+                errMsg = "Export produced no file"
+            ElseIf g_Fso.GetFile(outPath).Size = 0 Then
+                errMsg = "Export produced an empty file"
+            End If
+        End If
+        If errMsg <> "" Then
+            On Error Resume Next
+            If g_Fso.FileExists(outPath) Then g_Fso.DeleteFile outPath, True
+            Err.Clear
+            On Error GoTo 0
+        End If
+    End If
+    If errMsg <> "" Then
+        On Error Resume Next
+        WScript.StdErr.WriteLine "Warning: image export failed (" & fname & "): " & errMsg
+        Err.Clear
+        On Error GoTo 0
+    Else
+        fileRel = g_AssetsDirName & "/" & fname
+    End If
+    ExportImageFile = errMsg
+End Function
+
+Function GetAltText(shp)
+    Dim a
+    a = ""
+    On Error Resume Next
+    a = shp.AlternativeText
+    If Err.Number <> 0 Then
+        Err.Clear
+        a = ""
+    End If
+    On Error GoTo 0
+    GetAltText = StripWhitespace(CleanWordText(a))
+End Function
+
+Function GetLinkSource(shp)
+    Dim s
+    s = ""
+    On Error Resume Next
+    s = shp.LinkFormat.SourceFullName
+    If Err.Number <> 0 Then
+        Err.Clear
+        s = ""
+    End If
+    On Error GoTo 0
+    GetLinkSource = s
+End Function
+
+' Returns "Picture", "Chart" or "" for a floating/group-item shape.
+Function GetImageKind(shp)
+    Dim hc, t
+    GetImageKind = ""
+    hc = False
+    On Error Resume Next
+    hc = shp.HasChart
+    If Err.Number <> 0 Then
+        Err.Clear
+        hc = False
+    End If
+    If hc Then
+        GetImageKind = "Chart"
+        On Error GoTo 0
+        Exit Function
+    End If
+    t = 0
+    t = shp.Type
+    If Err.Number <> 0 Then
+        Err.Clear
+        t = 0
+    End If
+    On Error GoTo 0
+    If t = 13 Or t = 11 Then GetImageKind = "Picture"
+End Function
+
+Function GetChartTitle(shp)
+    Dim t
+    t = ""
+    On Error Resume Next
+    If shp.Chart.HasTitle Then t = shp.Chart.ChartTitle.Text
+    If Err.Number <> 0 Then
+        Err.Clear
+        t = ""
+    End If
+    On Error GoTo 0
+    GetChartTitle = StripWhitespace(CleanWordText(t))
+End Function
+
+Sub AppendImageBlock(sb, indent, fileRel, linkSrc, errMsg)
+    If Not g_ExportEnabled Then Exit Sub
+    sb.AppendLine indent & "image:"
+    If fileRel <> "" Then sb.AppendLine indent & "  file: """ & EscapeYamlString(fileRel) & """"
+    If linkSrc <> "" Then sb.AppendLine indent & "  link_source: """ & EscapeYamlString(linkSrc) & """"
+    If errMsg <> "" Then sb.AppendLine indent & "  export_error: """ & EscapeYamlString(errMsg) & """"
+End Sub
+
+' Exports (when enabled) and emits the image block of a floating or grouped picture/chart.
+Sub EmitImageForShape(sb, shp, kind, indent, pageNum)
+    If Not g_ExportEnabled Then Exit Sub
+    Dim fileRel, errMsg, linkSrc, nm
+    nm = ""
+    On Error Resume Next
+    nm = shp.Name
+    On Error GoTo 0
+    errMsg = ExportImageFile(shp, False, (kind = "Chart"), nm, Nothing, pageNum, fileRel)
+    linkSrc = ""
+    If kind = "Picture" Then linkSrc = GetLinkSource(shp)
+    AppendImageBlock sb, indent, fileRel, linkSrc, errMsg
+End Sub
+
+Sub EmitAltTextLine(sb, shp, indent)
+    Dim altTxt
+    altTxt = GetAltText(shp)
+    If altTxt <> "" Then sb.AppendLine FormatYamlScalar("alt_text", altTxt, indent)
+End Sub
+
+Sub EmitGroupImages(sb, grp, pageNum)
+    Dim n, gi, item, kind, anyImg, nm
+    n = 0
+    On Error Resume Next
+    n = grp.GroupItems.Count
+    On Error GoTo 0
+    anyImg = False
+    For gi = 1 To n
+        Set item = Nothing
+        On Error Resume Next
+        Set item = grp.GroupItems(gi)
+        On Error GoTo 0
+        If Not item Is Nothing Then
+            kind = GetImageKind(item)
+            If kind <> "" Then
+                If Not anyImg Then
+                    sb.AppendLine "        images:"
+                    anyImg = True
+                End If
+                nm = ""
+                On Error Resume Next
+                nm = item.Name
+                On Error GoTo 0
+                sb.AppendLine "          - name: """ & EscapeYamlString(nm) & """"
+                sb.AppendLine "            type: """ & kind & """"
+                If kind = "Chart" Then
+                    Dim ct
+                    ct = GetChartTitle(item)
+                    If ct <> "" Then sb.AppendLine FormatYamlScalar("text", ct, "            ")
+                End If
+                EmitAltTextLine sb, item, "            "
+                sb.AppendLine "            left: " & FormatCoord(item.Left)
+                sb.AppendLine "            top: " & FormatCoord(item.Top)
+                sb.AppendLine "            width: " & FormatCoord(item.Width)
+                sb.AppendLine "            height: " & FormatCoord(item.Height)
+                EmitImageForShape sb, item, kind, "            ", pageNum
+            End If
+        End If
+    Next
+End Sub
+
+' Registers the inline pictures/charts located on a page: exports them (when
+' enabled) and records the info used for content placeholders and shape entries.
+Sub RegisterPageInlineShapes(doc, pageNum, pageStart, pageEnd)
+    Dim pr, cnt, i, s, t, st, kind, xmlStr, dom, nm, altTxt, fileRel, errMsg, linkSrc
+    Dim isChart, ctitle, w, h, label
+    g_PageInlineCount = 0
+    ReDim g_PageInlineKeys(15)
+    cnt = 0
+    On Error Resume Next
+    Set pr = doc.Range(pageStart, pageEnd)
+    cnt = pr.InlineShapes.Count
+    If Err.Number <> 0 Then
+        Err.Clear
+        cnt = 0
+    End If
+    On Error GoTo 0
+
+    For i = 1 To cnt
+        Set s = Nothing
+        t = 0
+        st = -1
+        On Error Resume Next
+        Set s = pr.InlineShapes(i)
+        t = s.Type
+        st = s.Range.Start
+        If Err.Number <> 0 Then
+            Err.Clear
+            t = 0
+        End If
+        On Error GoTo 0
+        If (t = 3 Or t = 4 Or t = 12) And st >= pageStart And st < pageEnd Then
+            If Not g_InlineInfo.Exists(CStr(st)) Then
+                isChart = (t = 12)
+                If isChart Then kind = "Chart" Else kind = "Picture"
+                Set dom = LoadInlineShapeDom(doc, s, nm)
+                If nm = "" Then nm = kind & " " & (g_InlineInfo.Count + 1)
+                altTxt = GetAltText(s)
+                ctitle = ""
+                If isChart Then ctitle = GetChartTitle(s)
+                w = 0: h = 0
+                On Error Resume Next
+                w = s.Width
+                h = s.Height
+                On Error GoTo 0
+
+                fileRel = ""
+                errMsg = ""
+                linkSrc = ""
+                If g_ExportEnabled Then
+                    errMsg = ExportImageFile(s, True, isChart, nm, dom, pageNum, fileRel)
+                    If t = 4 Then linkSrc = GetLinkSource(s)
+                End If
+
+                label = altTxt
+                If label = "" Then label = nm
+                label = Replace(Replace(Replace(label, vbLf, " "), "[", "("), "]", ")")
+                label = Trim(label)
+
+                g_InlineInfo(CStr(st)) = Array(label, fileRel, errMsg, linkSrc, nm, kind, altTxt, w, h, ctitle)
+                If g_PageInlineCount > UBound(g_PageInlineKeys) Then
+                    ReDim Preserve g_PageInlineKeys(UBound(g_PageInlineKeys) * 2 + 1)
+                End If
+                g_PageInlineKeys(g_PageInlineCount) = CStr(st)
+                g_PageInlineCount = g_PageInlineCount + 1
+                Set dom = Nothing
+            End If
+        End If
+        Set s = Nothing
+    Next
+    Set pr = Nothing
+End Sub
+
+Sub EmitInlineShape(sb, key)
+    Dim info
+    info = g_InlineInfo(key)
+    sb.AppendLine "      - name: """ & EscapeYamlString(info(4)) & """"
+    sb.AppendLine "        type: """ & info(5) & """"
+    sb.AppendLine "        inline: true"
+    If info(9) <> "" Then sb.AppendLine FormatYamlScalar("text", info(9), "        ")
+    If info(6) <> "" Then sb.AppendLine FormatYamlScalar("alt_text", info(6), "        ")
+    sb.AppendLine "        width: " & FormatCoord(info(7))
+    sb.AppendLine "        height: " & FormatCoord(info(8))
+    AppendImageBlock sb, "        ", info(1), info(3), info(2)
+End Sub
+
+' Replaces the inline-shape marker character of each InlineShape in a range's text
+' (Word renders it as Chr(1) or "/") with a Markdown image placeholder.
+Function ReplaceInlineMarkers(rng, txt)
+    ReplaceInlineMarkers = txt
+    If IsNull(txt) Or IsEmpty(txt) Then Exit Function
+    Dim cnt, k, outS, s, key, info, ph, rStart, sPos, ch, lastPos
+    cnt = 0
+    On Error Resume Next
+    cnt = rng.InlineShapes.Count
+    If Err.Number <> 0 Then
+        Err.Clear
+        cnt = 0
+    End If
+    On Error GoTo 0
+    If cnt = 0 Then Exit Function
+    rStart = rng.Start
+    outS = ""
+    lastPos = 1
+    For k = 1 To cnt
+        sPos = -1
+        key = ""
+        On Error Resume Next
+        Set s = rng.InlineShapes(k)
+        key = CStr(s.Range.Start)
+        sPos = Len(rng.Document.Range(rStart, s.Range.Start).Text) + 1
+        If Err.Number <> 0 Then
+            Err.Clear
+            sPos = -1
+        End If
+        On Error GoTo 0
+        If sPos >= lastPos And sPos <= Len(txt) Then
+            ch = Mid(txt, sPos, 1)
+            If ch = Chr(1) Or ch = "/" Then
+                ph = ""
+                If g_InlineInfo.Exists(key) Then
+                    info = g_InlineInfo(key)
+                    ph = "![" & info(0) & "](" & info(1) & ")"
+                End If
+                outS = outS & Mid(txt, lastPos, sPos - lastPos) & ph
+                lastPos = sPos + 1
+            End If
+        End If
+    Next
+    ReplaceInlineMarkers = outS & Mid(txt, lastPos)
+End Function
+
+Function CellRangeText(rng)
+    CellRangeText = ReplaceInlineMarkers(rng, rng.Text)
+End Function
+
+' ------------------------------------------------------------------------------
 ' Word Content & Table Extraction
 ' ------------------------------------------------------------------------------
 
@@ -649,7 +1450,7 @@ Function FormatTableMarkdownCells(tbl, pageNum, pageStart, pageEnd)
         If r <= maxR Then
             targetGridRow = rowMap(r)
             If targetGridRow >= 0 Then
-                txt = CleanCellText(cell.Range.Text)
+                txt = CleanCellText(CellRangeText(cell.Range))
                 grid(targetGridRow, c - 1) = txt
                 If Len(txt) > colWidths(c - 1) Then
                     colWidths(c - 1) = Len(txt)
@@ -779,7 +1580,7 @@ Function FormatTableMarkdownForPage(tbl, pageNum, pageStart, pageEnd)
         srcRow = 1
         numCols = tbl.Rows(srcRow).Cells.Count
         For c = 1 To numCols
-            cellTxt = CleanCellText(tbl.Rows(srcRow).Cells(c).Range.Text)
+            cellTxt = CleanCellText(CellRangeText(tbl.Rows(srcRow).Cells(c).Range))
             grid(outRowIdx, c - 1) = cellTxt
             If Len(cellTxt) > colWidths(c - 1) Then colWidths(c - 1) = Len(cellTxt)
         Next
@@ -794,7 +1595,7 @@ Function FormatTableMarkdownForPage(tbl, pageNum, pageStart, pageEnd)
         srcRow = rowIndices(idx)
         numCols = tbl.Rows(srcRow).Cells.Count
         For c = 1 To numCols
-            cellTxt = CleanCellText(tbl.Rows(srcRow).Cells(c).Range.Text)
+            cellTxt = CleanCellText(CellRangeText(tbl.Rows(srcRow).Cells(c).Range))
             grid(outRowIdx, c - 1) = cellTxt
             If Len(cellTxt) > colWidths(c - 1) Then colWidths(c - 1) = Len(cellTxt)
         Next
@@ -882,7 +1683,7 @@ Function ExtractPageContent(doc, pageNum, pageStart, pageEnd)
                 End If
             End If
         Else
-            paraText = CleanWordText(para.Range.Text)
+            paraText = CleanWordText(ReplaceInlineMarkers(para.Range, para.Range.Text))
             If paraText <> "" Then
                 outlineLevel = 10
                 On Error Resume Next
@@ -1105,9 +1906,10 @@ End Function
 ' Core Extraction & Serialization
 ' ------------------------------------------------------------------------------
 
-Function ProcessDocument(doc)
-    Dim sb
+Function ProcessDocument(doc, yamlPath)
+    Dim sb, imgKind
     Set sb = New StringBuilder
+    InitImageExport yamlPath
 
     ' 1. Document properties
     Dim title, author
@@ -1284,6 +2086,7 @@ Function ProcessDocument(doc)
         End If
 
         sb.AppendLine "  - page: " & p
+        g_ImgSeq = 0
 
         ' Calculate page character boundaries
         Set rStart = Nothing
@@ -1332,6 +2135,9 @@ Function ProcessDocument(doc)
         sb.AppendLine FormatYamlScalar("header", headerText, "    ")
         sb.AppendLine FormatYamlScalar("footer", footerText, "    ")
 
+        ' Inline pictures/charts (exported first so content placeholders can reference them)
+        RegisterPageInlineShapes doc, p, pageStartPos, pageEndPos
+
         ' Page Content
         pageContent = ExtractPageContent(doc, p, pageStartPos, pageEndPos)
         sb.AppendLine FormatYamlScalar("content", pageContent, "    ")
@@ -1364,14 +2170,18 @@ Function ProcessDocument(doc)
         End If
 
         ' Output shapes
-        If numShapes = 0 Then
+        If numShapes = 0 And g_PageInlineCount = 0 Then
             sb.AppendLine "    shapes: []"
         Else
             sb.AppendLine "    shapes:"
+            For si = 0 To g_PageInlineCount - 1
+                EmitInlineShape sb, g_PageInlineKeys(si)
+            Next
             For si = 0 To numShapes - 1
                 Set curShp = shapeList(si)
                 shpType = GetShapeTypeName(curShp)
                 shpText = ExtractShapeText(curShp)
+                imgKind = GetImageKind(curShp)
 
                 sb.AppendLine "      - name: """ & EscapeYamlString(curShp.Name) & """"
                 sb.AppendLine "        type: """ & EscapeYamlString(shpType) & """"
@@ -1391,10 +2201,16 @@ Function ProcessDocument(doc)
                         sb.AppendLine "        text: """ & EscapeYamlString(shpText) & """"
                     End If
                 End If
+                If imgKind <> "" Then EmitAltTextLine sb, curShp, "        "
                 sb.AppendLine "        left: " & FormatCoord(curShp.Left)
                 sb.AppendLine "        top: " & FormatCoord(curShp.Top)
                 sb.AppendLine "        width: " & FormatCoord(curShp.Width)
                 sb.AppendLine "        height: " & FormatCoord(curShp.Height)
+                If imgKind <> "" Then
+                    EmitImageForShape sb, curShp, imgKind, "        ", p
+                ElseIf shpType = "Group" Then
+                    EmitGroupImages sb, curShp, p
+                End If
             Next
         End If
 
@@ -1539,6 +2355,7 @@ Function ProcessDocument(doc)
         End If
     Next
 
+    FinishImageExport
     ProcessDocument = sb.ToString()
 End Function
 
@@ -1676,7 +2493,7 @@ Sub Main()
         Set rootFolder = fso.GetFolder(inputArg)
         CollectDirectoryFiles fso, rootFolder, files, fileCount
 
-        Dim i, filePath, relPath, doc, wasOpen, yamlOutput, targetFile
+        Dim i, filePath, relPath, doc, wasOpen, yamlOutput, targetFile, yamlTarget
         For i = 0 To fileCount - 1
             filePath = files(i)
             relPath = GetRelativePath(inputArg, filePath, fso)
@@ -1700,7 +2517,10 @@ Sub Main()
 
             If Not doc Is Nothing Then
                 On Error Resume Next
-                yamlOutput = ProcessDocument(doc)
+                yamlTarget = ""
+                If isOutputSpecified Then yamlTarget = fso.BuildPath(outputArg, relPath & ".txt")
+                yamlOutput = ProcessDocument(doc, yamlTarget)
+                CleanupTempFiles
                 If Err.Number <> 0 Then
                     WScript.StdErr.WriteLine "Error: Failed to process document: " & filePath & " (" & Err.Description & ")"
                     Err.Clear
@@ -1789,7 +2609,12 @@ Sub Main()
         ' Convert document
         Dim singleYaml
         On Error Resume Next
-        singleYaml = ProcessDocument(targetDoc)
+        If isOutputSpecified Then
+            singleYaml = ProcessDocument(targetDoc, outputArg)
+        Else
+            singleYaml = ProcessDocument(targetDoc, "")
+        End If
+        CleanupTempFiles
         If Err.Number <> 0 Then
             WScript.StdErr.WriteLine "Error: Failed to extract document content (" & Err.Description & ")"
             exitCode = 1

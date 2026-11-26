@@ -453,8 +453,205 @@ Function ExtractSlideNotes(sld)
     ExtractSlideNotes = CleanPptText(notesText)
 End Function
 
+' ------------------------------------------------------------------------------
+' Image & Chart Export Helpers
+' ------------------------------------------------------------------------------
+
+Dim g_ExportImages  ' True when [output] is specified (image export enabled)
+Dim g_AssetsDir     ' Absolute path of the current assets directory
+Dim g_AssetsName    ' Assets directory name (relative to the YAML file directory)
+Dim g_SlideNo       ' Current slide index (for file naming)
+Dim g_ImgSeq        ' Image sequence within the current slide
+g_ExportImages = False
+g_AssetsDir = ""
+g_AssetsName = ""
+g_SlideNo = 0
+g_ImgSeq = 0
+
+Function Pad2(n)
+    If n < 10 Then
+        Pad2 = "0" & CStr(n)
+    Else
+        Pad2 = CStr(n)
+    End If
+End Function
+
+' Returns "Picture", "LinkedPicture", "Chart" or "" for a shape.
+Function GetImageKind(shp)
+    Dim t, ct, hasCh
+    GetImageKind = ""
+    hasCh = False
+    t = 0
+    ct = 0
+    On Error Resume Next
+    If shp.HasChart Then hasCh = True
+    Err.Clear
+    t = shp.Type
+    Err.Clear
+    If hasCh Then
+        GetImageKind = "Chart"
+    ElseIf t = 13 Then
+        GetImageKind = "Picture"
+    ElseIf t = 11 Then
+        GetImageKind = "LinkedPicture"
+    ElseIf t = 14 Then
+        ct = shp.PlaceholderFormat.ContainedType
+        If ct = 13 Then GetImageKind = "Picture"
+        If ct = 11 Then GetImageKind = "LinkedPicture"
+    End If
+    On Error GoTo 0
+End Function
+
+' Prepares the assets directory for a YAML output file (stale PNGs removed).
+Sub PrepareAssets(yamlPath)
+    Dim fso, f, folder
+    g_AssetsDir = ""
+    g_AssetsName = ""
+    If Not g_ExportImages Or yamlPath = "" Then Exit Sub
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    g_AssetsName = fso.GetBaseName(yamlPath) & ".assets"
+    g_AssetsDir = fso.BuildPath(fso.GetParentFolderName(fso.GetAbsolutePathName(yamlPath)), g_AssetsName)
+    On Error Resume Next
+    If fso.FolderExists(g_AssetsDir) Then
+        Set folder = fso.GetFolder(g_AssetsDir)
+        For Each f In folder.Files
+            If LCase(fso.GetExtensionName(f.Name)) = "png" Then fso.DeleteFile f.Path, True
+        Next
+    End If
+    On Error GoTo 0
+End Sub
+
+' Removes the assets directory again if it exists but is empty.
+Sub FinishAssets()
+    Dim fso, folder
+    If g_AssetsDir = "" Then Exit Sub
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    On Error Resume Next
+    If fso.FolderExists(g_AssetsDir) Then
+        Set folder = fso.GetFolder(g_AssetsDir)
+        If folder.Files.Count = 0 And folder.SubFolders.Count = 0 Then fso.DeleteFolder g_AssetsDir, True
+    End If
+    On Error GoTo 0
+End Sub
+
+' Exports a shape as PNG. Returns True on success; relFile is the YAML-relative path.
+Function ExportShapeImage(shp, ByRef relFile, ByRef errMsg)
+    Dim fso, fileName, fullPath, desc
+    ExportShapeImage = False
+    relFile = ""
+    errMsg = ""
+    g_ImgSeq = g_ImgSeq + 1
+    If g_AssetsDir = "" Then
+        errMsg = "Assets directory is not available"
+        Exit Function
+    End If
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    fileName = "slide" & Pad2(g_SlideNo) & "_" & Pad2(g_ImgSeq) & ".png"
+    fullPath = fso.BuildPath(g_AssetsDir, fileName)
+    On Error Resume Next
+    If Not fso.FolderExists(g_AssetsDir) Then CreateFolderRecursive fso, g_AssetsDir
+    If fso.FileExists(fullPath) Then fso.DeleteFile fullPath, True
+    Err.Clear
+    shp.Export fullPath, 2 ' ppShapeFormatPNG
+    If Err.Number <> 0 Then
+        desc = Err.Description
+        If desc = "" Then desc = "Error " & Err.Number
+        errMsg = desc
+        Err.Clear
+    ElseIf Not fso.FileExists(fullPath) Then
+        errMsg = "Export produced no file"
+    Else
+        relFile = g_AssetsName & "/" & fileName
+        ExportShapeImage = True
+    End If
+    On Error GoTo 0
+End Function
+
+' Emits the body of a picture/chart item: chart title text, alt_text,
+' coordinates and the image block. ind is the key indentation.
+Sub EmitImageItemBody(sb, ind, shp, kind)
+    Dim txt, alt, shpL, shpT, shpW, shpH, relFile, errMsg, src
+    txt = ""
+    alt = ""
+    shpL = 0: shpT = 0: shpW = 0: shpH = 0
+    If kind = "Chart" Then txt = ExtractPptShapeText(shp)
+    On Error Resume Next
+    alt = CleanPptText(shp.AlternativeText)
+    shpL = shp.Left
+    shpT = shp.Top
+    shpW = shp.Width
+    shpH = shp.Height
+    On Error GoTo 0
+
+    If txt <> "" Then
+        If InStr(txt, vbLf) > 0 Then
+            sb.AppendLine ind & "text: " & FormatBlockScalar(txt, ind & "  ")
+        Else
+            sb.AppendLine ind & "text: """ & EscapeYamlString(txt) & """"
+        End If
+    End If
+    If alt <> "" Then sb.AppendLine ind & "alt_text: """ & EscapeYamlString(alt) & """"
+    sb.AppendLine ind & "left: " & FormatCoord(shpL)
+    sb.AppendLine ind & "top: " & FormatCoord(shpT)
+    sb.AppendLine ind & "width: " & FormatCoord(shpW)
+    sb.AppendLine ind & "height: " & FormatCoord(shpH)
+
+    If g_ExportImages Then
+        sb.AppendLine ind & "image:"
+        If ExportShapeImage(shp, relFile, errMsg) Then
+            sb.AppendLine ind & "  file: """ & EscapeYamlString(relFile) & """"
+        Else
+            sb.AppendLine ind & "  export_error: """ & EscapeYamlString(errMsg) & """"
+            WScript.StdErr.WriteLine "Warning: Failed to export image for slide " & g_SlideNo & " shape '" & GetSafeShapeName(shp) & "': " & errMsg
+        End If
+        If kind = "LinkedPicture" Then
+            src = ""
+            On Error Resume Next
+            src = shp.LinkFormat.SourceFullName
+            On Error GoTo 0
+            If src <> "" Then sb.AppendLine ind & "  link_source: """ & EscapeYamlString(src) & """"
+        End If
+    End If
+End Sub
+
+Function GetSafeShapeName(shp)
+    GetSafeShapeName = "Shape"
+    On Error Resume Next
+    GetSafeShapeName = shp.Name
+    On Error GoTo 0
+End Function
+
+' Recursively emits pictures/charts nested in a group into sb (list items).
+Sub CollectGroupImages(sb, grp, ind)
+    Dim n, g, item, kind, itype
+    n = 0
+    On Error Resume Next
+    n = grp.GroupItems.Count
+    On Error GoTo 0
+    For g = 1 To n
+        Set item = Nothing
+        On Error Resume Next
+        Set item = grp.GroupItems(g)
+        On Error GoTo 0
+        If Not item Is Nothing Then
+            kind = GetImageKind(item)
+            If kind <> "" Then
+                sb.AppendLine ind & "- name: """ & EscapeYamlString(GetSafeShapeName(item)) & """"
+                sb.AppendLine ind & "  type: """ & kind & """"
+                EmitImageItemBody sb, ind & "  ", item, kind
+            Else
+                itype = 0
+                On Error Resume Next
+                itype = item.Type
+                On Error GoTo 0
+                If itype = 6 Then CollectGroupImages sb, item, ind
+            End If
+        End If
+    Next
+End Sub
+
 Function GetShapeTypeName(shp)
-    Dim t, hasSa, hasTbl, hasCh
+    Dim t, hasSa, hasTbl, hasCh, imgKind
     hasSa = False
     hasTbl = False
     hasCh = False
@@ -476,6 +673,12 @@ Function GetShapeTypeName(shp)
     End If
     If hasSa Then
         GetShapeTypeName = "SmartArt"
+        Exit Function
+    End If
+
+    imgKind = GetImageKind(shp)
+    If imgKind = "Picture" Or imgKind = "LinkedPicture" Then
+        GetShapeTypeName = imgKind
         Exit Function
     End If
 
@@ -895,9 +1098,10 @@ End Sub
 ' Core Presentation Processing & YAML Serialization
 ' ------------------------------------------------------------------------------
 
-Function ProcessPresentation(pres)
+Function ProcessPresentation(pres, yamlPath)
     Dim sb
     Set sb = New StringBuilder
+    PrepareAssets yamlPath
 
     ' 1. Presentation metadata
     Dim title, author
@@ -940,6 +1144,7 @@ Function ProcessPresentation(pres)
 
     If totalSlides = 0 Then
         sb.AppendLine "slides: []"
+        FinishAssets
         ProcessPresentation = sb.ToString()
         Exit Function
     End If
@@ -956,9 +1161,12 @@ Function ProcessPresentation(pres)
     Dim cmtCount, ci, cmt, cmtAuthor, cmtText
     Dim repCount, ri, rep, repAuthor, repText
     Dim shpName, shpL, shpT, shpW, shpH
+    Dim imgKind, grpSb, grpImgs
 
     For sIdx = 1 To totalSlides
         Set sld = pres.Slides(sIdx)
+        g_SlideNo = sIdx
+        g_ImgSeq = 0
         If sIdx > 1 Then
             sb.AppendLine ""
         End If
@@ -1026,6 +1234,10 @@ Function ProcessPresentation(pres)
                 sb.AppendLine "      - name: """ & EscapeYamlString(shpName) & """"
                 sb.AppendLine "        type: """ & EscapeYamlString(shpType) & """"
 
+                imgKind = GetImageKind(curShp)
+                If imgKind <> "" Then
+                    EmitImageItemBody sb, "        ", curShp, imgKind
+                Else
                 If shpType = "Table" And curShp.HasTable Then
                     tblMd = FormatPptTableMarkdown(curShp.Table)
                     If tblMd <> "" Then
@@ -1046,6 +1258,17 @@ Function ProcessPresentation(pres)
                 sb.AppendLine "        top: " & FormatCoord(shpT)
                 sb.AppendLine "        width: " & FormatCoord(shpW)
                 sb.AppendLine "        height: " & FormatCoord(shpH)
+
+                If shpType = "Group" Then
+                    Set grpSb = New StringBuilder
+                    CollectGroupImages grpSb, curShp, "          "
+                    grpImgs = grpSb.ToString()
+                    If grpImgs <> "" Then
+                        sb.AppendLine "        images:"
+                        sb.Append grpImgs
+                    End If
+                End If
+                End If
             Next
         End If
 
@@ -1141,6 +1364,7 @@ Function ProcessPresentation(pres)
         End If
     Next
 
+    FinishAssets
     ProcessPresentation = sb.ToString()
 End Function
 
@@ -1230,6 +1454,7 @@ Sub Main()
     Dim inputArg, outputArg, isOutputSpecified
     inputArg = WScript.Arguments(0)
     isOutputSpecified = (WScript.Arguments.Count = 2)
+    g_ExportImages = isOutputSpecified
     If isOutputSpecified Then
         outputArg = WScript.Arguments(1)
     Else
@@ -1321,15 +1546,16 @@ Sub Main()
             End If
 
             If Not pres Is Nothing Then
+                targetFile = ""
+                If isOutputSpecified Then targetFile = fso.BuildPath(outputArg, relPath & ".txt")
                 On Error Resume Next
-                yamlOutput = ProcessPresentation(pres)
+                yamlOutput = ProcessPresentation(pres, targetFile)
                 If Err.Number <> 0 Then
                     WScript.StdErr.WriteLine "Error: Failed to process presentation: " & filePath & " (" & Err.Description & ")"
                     Err.Clear
                     exitCode = 1
                 Else
                     If isOutputSpecified Then
-                        targetFile = fso.BuildPath(outputArg, relPath & ".txt")
                         EnsureParentFolderExists fso, targetFile
                         WriteUtf8File targetFile, yamlOutput
                     Else
@@ -1412,7 +1638,7 @@ Sub Main()
         ' Convert presentation
         Dim singleYaml
         On Error Resume Next
-        singleYaml = ProcessPresentation(targetPres)
+        singleYaml = ProcessPresentation(targetPres, outputArg)
         If Err.Number <> 0 Then
             WScript.StdErr.WriteLine "Error: Failed to extract presentation content (" & Err.Description & ")"
             exitCode = 1
