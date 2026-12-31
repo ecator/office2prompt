@@ -597,19 +597,36 @@ Sub EmitImageItemBody(sb, ind, shp, kind)
     sb.AppendLine ind & "height: " & FormatCoord(shpH)
 
     If g_ExportImages Then
+        Dim linkFso, srcLower, linkMissing
+        src = ""
+        linkMissing = False
+        If kind = "LinkedPicture" Then
+            On Error Resume Next
+            src = shp.LinkFormat.SourceFullName
+            On Error GoTo 0
+            If src <> "" Then
+                srcLower = LCase(src)
+                If Left(srcLower, 7) <> "http://" And Left(srcLower, 8) <> "https://" And Left(srcLower, 5) <> "file:" Then
+                    Set linkFso = CreateObject("Scripting.FileSystemObject")
+                    If Not linkFso.FileExists(src) Then linkMissing = True
+                    Set linkFso = Nothing
+                End If
+            End If
+        End If
         sb.AppendLine ind & "image:"
-        If ExportShapeImage(shp, relFile, errMsg) Then
+        If linkMissing Then
+            g_ImgSeq = g_ImgSeq + 1
+            errMsg = "Linked picture source is not accessible: " & src
+            sb.AppendLine ind & "  export_error: """ & EscapeYamlString(errMsg) & """"
+            WScript.StdErr.WriteLine "Warning: Failed to export image for slide " & g_SlideNo & " shape '" & GetSafeShapeName(shp) & "': " & errMsg
+        ElseIf ExportShapeImage(shp, relFile, errMsg) Then
             sb.AppendLine ind & "  file: """ & EscapeYamlString(relFile) & """"
         Else
             sb.AppendLine ind & "  export_error: """ & EscapeYamlString(errMsg) & """"
             WScript.StdErr.WriteLine "Warning: Failed to export image for slide " & g_SlideNo & " shape '" & GetSafeShapeName(shp) & "': " & errMsg
         End If
-        If kind = "LinkedPicture" Then
-            src = ""
-            On Error Resume Next
-            src = shp.LinkFormat.SourceFullName
-            On Error GoTo 0
-            If src <> "" Then sb.AppendLine ind & "  link_source: """ & EscapeYamlString(src) & """"
+        If kind = "LinkedPicture" And src <> "" Then
+            sb.AppendLine ind & "  link_source: """ & EscapeYamlString(src) & """"
         End If
     End If
 End Sub
@@ -1461,6 +1478,22 @@ Sub Main()
         outputArg = ""
     End If
 
+    Dim isDirectory
+    isDirectory = fso.FolderExists(inputArg)
+    If isOutputSpecified Then
+        If isDirectory Then
+            If fso.FileExists(outputArg) Then
+                WScript.StdErr.WriteLine "Error: Target output must be a directory when input is a directory: " & outputArg
+                WScript.Quit 1
+            End If
+        Else
+            If fso.FolderExists(outputArg) Or Right(outputArg, 1) = "\" Or Right(outputArg, 1) = "/" Then
+                WScript.StdErr.WriteLine "Error: Target output must be a file path when input is a single file: " & outputArg
+                WScript.Quit 1
+            End If
+        End If
+    End If
+
     ' 2. Initialize PowerPoint COM Application
     Dim pptApp, appWasRunning
     appWasRunning = False
@@ -1496,23 +1529,7 @@ Sub Main()
     exitCode = 0
 
     ' 3. Process Input
-    Dim isDirectory
-    isDirectory = fso.FolderExists(inputArg)
-
     If isDirectory Then
-        If isOutputSpecified Then
-            If fso.FileExists(outputArg) Then
-                WScript.StdErr.WriteLine "Error: Target output must be a directory when input is a directory: " & outputArg
-                If Not appWasRunning Then
-                    On Error Resume Next
-                    If pptApp.Presentations.Count = 0 Then pptApp.Quit
-                    On Error GoTo 0
-                End If
-                Set pptApp = Nothing
-                WScript.Quit 1
-            End If
-        End If
-
         ' Directory Processing Mode
         Dim files(), fileCount
         ReDim files(63)
@@ -1558,6 +1575,11 @@ Sub Main()
                     If isOutputSpecified Then
                         EnsureParentFolderExists fso, targetFile
                         WriteUtf8File targetFile, yamlOutput
+                        If Err.Number <> 0 Then
+                            WScript.StdErr.WriteLine "Error: Failed to write output file: " & targetFile & " (" & Err.Description & ")"
+                            Err.Clear
+                            exitCode = 1
+                        End If
                     Else
                         SafeStdOutWriteLine relPath
                         SafeStdOutWrite yamlOutput
@@ -1646,6 +1668,11 @@ Sub Main()
             If isOutputSpecified Then
                 EnsureParentFolderExists fso, outputArg
                 WriteUtf8File outputArg, singleYaml
+                If Err.Number <> 0 Then
+                    WScript.StdErr.WriteLine "Error: Failed to write output file: " & outputArg & " (" & Err.Description & ")"
+                    Err.Clear
+                    exitCode = 1
+                End If
             Else
                 SafeStdOutWriteLine targetPres.Name
                 SafeStdOutWrite singleYaml

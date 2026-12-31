@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 
 import pytest
+import pythoncom
+import win32com.client as win32
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
@@ -17,6 +19,7 @@ from helpers import (
     create_ignored_files,
     load_yaml_file,
     make_image_bytes,
+    make_image_file,
     parse_stdout_single,
     run_converter,
     validate_ppt_schema,
@@ -255,3 +258,66 @@ def test_ppt_stdout_mode_no_images_and_no_disk_side_effects(ppt_dynamic_env: dic
     assert not re.search(r"^\s+image:\s*$", res_dir.stdout, re.M)
 
     assert set(in_dir.rglob("*")) == before, "Stdout mode modified input directory"
+
+
+def test_ppt_broken_linked_picture_graceful_degradation(tmp_path: Path) -> None:
+    gone_pic = make_image_file(tmp_path / "gone_ppt.png", (200, 50, 50))
+    ok_pic = make_image_file(tmp_path / "ok_ppt.png", (40, 180, 70))
+
+    mixed_deck = tmp_path / "mixed_broken_deck.pptx"
+    only_broken_deck = tmp_path / "only_broken_deck.pptx"
+
+    pythoncom.CoInitialize()
+    ppt = win32.DispatchEx("PowerPoint.Application")
+    try:
+        pres1 = ppt.Presentations.Add(False)
+        s1 = pres1.Slides.Add(1, 12)  # ppLayoutBlank
+        broken_shp = s1.Shapes.AddPicture(str(gone_pic.resolve()), -1, 0, 50, 40, 120, 60)
+        broken_shp.AlternativeText = "Missing External PPT Diagram"
+        healthy_shp = s1.Shapes.AddPicture(str(ok_pic.resolve()), 0, -1, 50, 160, 120, 60)
+        healthy_shp.AlternativeText = "Healthy Embedded PPT Diagram"
+        pres1.SaveAs(str(mixed_deck.resolve()))
+        pres1.Close()
+
+        pres2 = ppt.Presentations.Add(False)
+        s2 = pres2.Slides.Add(1, 12)
+        only_shp = s2.Shapes.AddPicture(str(gone_pic.resolve()), -1, 0, 50, 40, 120, 60)
+        only_shp.AlternativeText = "Only Broken PPT Link"
+        pres2.SaveAs(str(only_broken_deck.resolve()))
+        pres2.Close()
+    finally:
+        ppt.Quit()
+        ppt = None
+        pythoncom.CoUninitialize()
+
+    # Delete the linked target so the link is broken at extraction time.
+    gone_pic.unlink()
+
+    # 1. Mixed slide: broken link emits export_error + Warning while sibling picture still exports
+    mixed_out = tmp_path / "mixed_ppt_out.yaml"
+    res = run_converter("ppt2prompt.vbs", [mixed_deck, mixed_out], allow_stderr=True)
+    assert res.returncode == 0
+    assert "Warning:" in res.stderr
+
+    data = load_yaml_file(mixed_out)
+    exported = validate_ppt_schema(data, yaml_path=mixed_out, allow_export_error=True)
+    assert exported == ["mixed_ppt_out.assets/slide01_02.png"]
+
+    shapes = {s.get("alt_text"): s for s in data["slides"][0]["shapes"]}
+    broken = shapes["Missing External PPT Diagram"]
+    assert broken["type"] == "LinkedPicture"
+    assert "file" not in broken["image"]
+    assert "gone_ppt.png" in broken["image"]["export_error"]
+    assert "gone_ppt.png" in broken["image"]["link_source"]
+
+    healthy = shapes["Healthy Embedded PPT Diagram"]
+    assert healthy["image"]["file"] == "mixed_ppt_out.assets/slide01_02.png"
+
+    # 2. All-broken presentation: exits 0 and removes empty .assets directory
+    only_out = tmp_path / "only_broken_ppt.yaml"
+    res_only = run_converter("ppt2prompt.vbs", [only_broken_deck, only_out], allow_stderr=True)
+    assert res_only.returncode == 0
+    assert "Warning:" in res_only.stderr
+    only_data = load_yaml_file(only_out)
+    assert validate_ppt_schema(only_data, yaml_path=only_out, allow_export_error=True) == []
+    assert not (tmp_path / "only_broken_ppt.assets").exists()

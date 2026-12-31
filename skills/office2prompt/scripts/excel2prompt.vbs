@@ -815,6 +815,17 @@ Function ExportShapeImage(shp, kind, sheetIdx, seq, ByRef relFile, ByRef errMsg)
     ExportShapeImage = False
     relFile = ""
     errMsg = ""
+    If kind = "LinkedPicture" Then
+        Dim linkSrc, linkLower
+        linkSrc = GetLinkSource(shp)
+        linkLower = LCase(linkSrc)
+        If linkSrc <> "" And Left(linkLower, 7) <> "http://" And Left(linkLower, 8) <> "https://" And Left(linkLower, 5) <> "file:" Then
+            If Not g_Fso.FileExists(linkSrc) Then
+                errMsg = "Linked picture source is not accessible: " & linkSrc
+                Exit Function
+            End If
+        End If
+    End If
     Dim fname, fullPath, ok, detail
     fname = "sheet" & Right("0" & sheetIdx, 2) & "_" & Right("0" & seq, 2) & ".png"
     CreateFolderRecursive g_Fso, g_AssetsDir
@@ -1274,6 +1285,22 @@ Sub Main()
         outputArg = ""
     End If
 
+    Dim isDirectory
+    isDirectory = fso.FolderExists(inputArg)
+    If isOutputSpecified Then
+        If isDirectory Then
+            If fso.FileExists(outputArg) Then
+                WScript.StdErr.WriteLine "Error: Target output must be a directory when input is a directory: " & outputArg
+                WScript.Quit 1
+            End If
+        Else
+            If fso.FolderExists(outputArg) Or Right(outputArg, 1) = "\" Or Right(outputArg, 1) = "/" Then
+                WScript.StdErr.WriteLine "Error: Target output must be a file path when input is a single file: " & outputArg
+                WScript.Quit 1
+            End If
+        End If
+    End If
+
     ' 2. Initialize Excel COM Application
     Dim xlApp, appWasRunning
     appWasRunning = False
@@ -1307,9 +1334,6 @@ Sub Main()
     exitCode = 0
 
     ' 3. Process Input
-    Dim isDirectory
-    isDirectory = fso.FolderExists(inputArg)
-
     If isDirectory Then
         ' Directory Processing Mode
         Dim files(), fileCount
@@ -1358,6 +1382,11 @@ Sub Main()
                 Else
                     If isOutputSpecified Then
                         WriteUtf8File targetFile, yamlOutput
+                        If Err.Number <> 0 Then
+                            WScript.StdErr.WriteLine "Error: Failed to write output file: " & targetFile & " (" & Err.Description & ")"
+                            Err.Clear
+                            exitCode = 1
+                        End If
                     Else
                         SafeStdOutWriteLine relPath
                         SafeStdOutWrite yamlOutput
@@ -1439,9 +1468,6 @@ Sub Main()
         targetSingleOut = ""
         If isOutputSpecified Then
             targetSingleOut = outputArg
-            If fso.FolderExists(outputArg) Then
-                targetSingleOut = fso.BuildPath(outputArg, fso.GetFileName(targetWb.Name) & ".txt")
-            End If
             EnsureParentFolderExists fso, targetSingleOut
         End If
         On Error Resume Next
@@ -1453,6 +1479,11 @@ Sub Main()
         Else
             If isOutputSpecified Then
                 WriteUtf8File targetSingleOut, singleYaml
+                If Err.Number <> 0 Then
+                    WScript.StdErr.WriteLine "Error: Failed to write output file: " & targetSingleOut & " (" & Err.Description & ")"
+                    Err.Clear
+                    exitCode = 1
+                End If
             Else
                 SafeStdOutWriteLine targetWb.Name
                 SafeStdOutWrite singleYaml

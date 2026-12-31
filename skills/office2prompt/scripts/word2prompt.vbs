@@ -2447,6 +2447,22 @@ Sub Main()
         outputArg = ""
     End If
 
+    Dim isDirectory
+    isDirectory = fso.FolderExists(inputArg)
+    If isOutputSpecified Then
+        If isDirectory Then
+            If fso.FileExists(outputArg) Then
+                WScript.StdErr.WriteLine "Error: Target output must be a directory when input is a directory: " & outputArg
+                WScript.Quit 1
+            End If
+        Else
+            If fso.FolderExists(outputArg) Or Right(outputArg, 1) = "\" Or Right(outputArg, 1) = "/" Then
+                WScript.StdErr.WriteLine "Error: Target output must be a file path when input is a single file: " & outputArg
+                WScript.Quit 1
+            End If
+        End If
+    End If
+
     ' 2. Initialize Word COM Application
     Dim wordApp, appWasRunning
     appWasRunning = False
@@ -2480,9 +2496,6 @@ Sub Main()
     exitCode = 0
 
     ' 3. Process Input
-    Dim isDirectory
-    isDirectory = fso.FolderExists(inputArg)
-
     If isDirectory Then
         ' Directory Processing Mode
         Dim files(), fileCount
@@ -2530,6 +2543,11 @@ Sub Main()
                         targetFile = fso.BuildPath(outputArg, relPath & ".txt")
                         EnsureParentFolderExists fso, targetFile
                         WriteUtf8File targetFile, yamlOutput
+                        If Err.Number <> 0 Then
+                            WScript.StdErr.WriteLine "Error: Failed to write output file: " & targetFile & " (" & Err.Description & ")"
+                            Err.Clear
+                            exitCode = 1
+                        End If
                     Else
                         SafeStdOutWriteLine relPath
                         SafeStdOutWrite yamlOutput
@@ -2622,6 +2640,11 @@ Sub Main()
             If isOutputSpecified Then
                 EnsureParentFolderExists fso, outputArg
                 WriteUtf8File outputArg, singleYaml
+                If Err.Number <> 0 Then
+                    WScript.StdErr.WriteLine "Error: Failed to write output file: " & outputArg & " (" & Err.Description & ")"
+                    Err.Clear
+                    exitCode = 1
+                End If
             Else
                 SafeStdOutWriteLine targetDoc.Name
                 SafeStdOutWrite singleYaml

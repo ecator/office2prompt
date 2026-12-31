@@ -355,3 +355,78 @@ def test_word_stdout_mode_no_images_and_no_disk_side_effects(word_dynamic_env: d
     assert not re.search(r"^\s+image:\s*$", res_dir.stdout, re.M)
 
     assert set(in_dir.rglob("*")) == before, "Stdout mode modified input directory"
+
+
+def test_word_broken_linked_picture_graceful_degradation(tmp_path: Path) -> None:
+    gone_pic = make_image_file(tmp_path / "gone_word.png", (210, 60, 40))
+    ok_pic = make_image_file(tmp_path / "ok_word.png", (40, 90, 210))
+
+    mixed_doc = tmp_path / "mixed_broken.docx"
+    only_broken_doc = tmp_path / "only_broken.docx"
+
+    pythoncom.CoInitialize()
+    w = win32.DispatchEx("Word.Application")
+    w.Visible = False
+    w.DisplayAlerts = 0
+    try:
+        doc1 = w.Documents.Add()
+        doc1.Range().Text = "First paragraph.\rSecond paragraph.\r"
+        p1_end = doc1.Paragraphs(1).Range
+        p1_end.Collapse(0)
+        broken_ish = doc1.InlineShapes.AddPicture(str(gone_pic.resolve()), True, False, p1_end)
+        broken_ish.AlternativeText = "Missing External Word Pic"
+
+        p2_end = doc1.Paragraphs(2).Range
+        p2_end.Collapse(0)
+        ok_ish = doc1.InlineShapes.AddPicture(str(ok_pic.resolve()), False, True, p2_end)
+        ok_ish.AlternativeText = "Healthy Embedded Word Pic"
+        doc1.SaveAs2(str(mixed_doc.resolve()))
+        doc1.Close(False)
+
+        doc2 = w.Documents.Add()
+        doc2.Range().Text = "Only broken link paragraph.\r"
+        d2_end = doc2.Paragraphs(1).Range
+        d2_end.Collapse(0)
+        only_ish = doc2.InlineShapes.AddPicture(str(gone_pic.resolve()), True, False, d2_end)
+        only_ish.AlternativeText = "Only Broken Word Link"
+        doc2.SaveAs2(str(only_broken_doc.resolve()))
+        doc2.Close(False)
+    finally:
+        w.Quit()
+        w = None
+        pythoncom.CoUninitialize()
+
+    # Delete the linked target so the link is broken at extraction time.
+    gone_pic.unlink()
+
+    # 1. Mixed document: broken link degrades gracefully while healthy image exports
+    mixed_out = tmp_path / "mixed_word_out.yaml"
+    res = run_converter("word2prompt.vbs", [mixed_doc, mixed_out], allow_stderr=True)
+    assert res.returncode == 0
+    assert "Warning:" in res.stderr
+
+    data = load_yaml_file(mixed_out)
+    exported = validate_word_schema(data, yaml_path=mixed_out, allow_export_error=True)
+    assert exported == ["mixed_word_out.assets/page01_02.png"]
+
+    content = data["pages"][0]["content"]
+    assert "![Missing External Word Pic]()" in content
+    assert "![Healthy Embedded Word Pic](mixed_word_out.assets/page01_02.png)" in content
+
+    shapes = {s.get("alt_text"): s for s in data["pages"][0]["shapes"]}
+    broken = shapes["Missing External Word Pic"]
+    assert "file" not in broken["image"]
+    assert "gone_word.png" in broken["image"]["export_error"]
+    assert "gone_word.png" in broken["image"]["link_source"]
+
+    healthy = shapes["Healthy Embedded Word Pic"]
+    assert healthy["image"]["file"] == "mixed_word_out.assets/page01_02.png"
+
+    # 2. All-broken document: exits 0 and leaves no empty .assets directory
+    only_out = tmp_path / "only_broken_word.yaml"
+    res_only = run_converter("word2prompt.vbs", [only_broken_doc, only_out], allow_stderr=True)
+    assert res_only.returncode == 0
+    assert "Warning:" in res_only.stderr
+    only_data = load_yaml_file(only_out)
+    assert validate_word_schema(only_data, yaml_path=only_out, allow_export_error=True) == []
+    assert not (tmp_path / "only_broken_word.assets").exists()

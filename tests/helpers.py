@@ -166,6 +166,7 @@ def make_emf_file(path: Path) -> Path:
         "$g0.ReleaseHdc($dc); "
         "$g = [System.Drawing.Graphics]::FromImage($m); "
         "$g.FillRectangle([System.Drawing.Brushes]::ForestGreen, 0, 0, 120, 60); "
+        "$g.FillRectangle([System.Drawing.Brushes]::Gold, 0, 0, 60, 30); "
         "$g.Dispose(); $m.Dispose(); $g0.Dispose()"
     )
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
@@ -185,8 +186,8 @@ def create_ignored_files(base_dir: Path, ext: str) -> None:
     (git_dir / f"ignored{ext}").write_text("hidden dir file", encoding="utf-8")
 
 
-def assert_valid_png(png_path: Path) -> None:
-    """Assert that `png_path` exists, has PNG magic bytes, and opens as a non-empty image."""
+def assert_valid_png(png_path: Path, *, check_non_blank: bool = True) -> None:
+    """Assert that `png_path` exists, has PNG magic bytes, opens cleanly, and is not blank."""
     assert png_path.exists(), f"Missing exported PNG: {png_path}"
     raw = png_path.read_bytes()
     assert raw[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG header in {png_path}"
@@ -195,6 +196,17 @@ def assert_valid_png(png_path: Path) -> None:
     with PilImage.open(png_path) as im:
         w, h = im.size
         assert w > 0 and h > 0, f"Invalid PNG dimensions {w}x{h} in {png_path}"
+        if check_non_blank:
+            rgba = im.convert("RGBA")
+            _, alpha_max = rgba.getextrema()[3]
+            assert alpha_max > 0, f"Exported PNG is completely transparent in {png_path}"
+            # Composite onto white so transparent noise cannot masquerade as visual content.
+            white_bg = PilImage.new("RGBA", rgba.size, (255, 255, 255, 255))
+            composited = PilImage.alpha_composite(white_bg, rgba).convert("RGB")
+            colors = composited.getcolors(maxcolors=16)
+            assert colors is None or len(colors) >= 2, (
+                f"Exported PNG appears blank or uniform single-color ({colors}) in {png_path}"
+            )
 
 
 def load_yaml_file(path: Path) -> dict[str, Any]:
@@ -220,6 +232,31 @@ def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
+def _assert_keys(
+    mapping: Any,
+    *,
+    required: set[str],
+    optional: set[str] | frozenset[str] = frozenset(),
+    ctx: str,
+) -> None:
+    """Assert `mapping` is a dict containing all `required` keys and only allowed keys."""
+    assert isinstance(mapping, dict), f"Expected mapping ({ctx}), got {type(mapping)}"
+    actual = set(mapping.keys())
+    missing = required - actual
+    extra = actual - (required | set(optional))
+    assert not missing, f"Missing required keys {sorted(missing)} ({ctx}): {sorted(actual)}"
+    assert not extra, f"Unexpected extra keys {sorted(extra)} ({ctx}): {sorted(actual)}"
+
+
+def _assert_optional_non_empty_str(mapping: dict[str, Any], key: str, ctx: str) -> None:
+    """Assert that if optional `key` is present in `mapping`, it is a non-empty string."""
+    if key in mapping:
+        val = mapping[key]
+        assert isinstance(val, str) and val.strip() != "", (
+            f"Optional key `{key}` must be a non-empty string when present ({ctx}): {val!r}"
+        )
+
+
 def _validate_image_block(
     image: Any,
     *,
@@ -227,24 +264,39 @@ def _validate_image_block(
     scope_index: int,
     yaml_path: Path | None,
     expect_images: bool,
+    allow_export_error: bool = False,
     context: str,
 ) -> str | None:
     if not expect_images:
         raise AssertionError(f"Unexpected `image` block in stdout mode ({context}): {image}")
 
-    assert isinstance(image, dict), f"`image` must be a dict ({context}): {image}"
-    assert "export_error" not in image, f"Unexpected image export_error ({context}): {image}"
+    _assert_keys(
+        image,
+        required=set(),
+        optional={"file", "link_source", "export_error"},
+        ctx=f"{context} image",
+    )
+    _assert_optional_non_empty_str(image, "link_source", f"{context} image")
+
+    has_file = "file" in image
+    has_err = "export_error" in image
+    if not allow_export_error:
+        assert not has_err, f"Unexpected image export_error ({context}): {image}"
+        assert has_file, f"Missing `image.file` ({context}): {image}"
+    else:
+        assert has_file ^ has_err, (
+            f"`image` must contain exactly one of `file` or `export_error` ({context}): {image}"
+        )
+        if has_err:
+            _assert_optional_non_empty_str(image, "export_error", f"{context} image")
+            return None
+
     rel = image.get("file")
     assert isinstance(rel, str) and rel, f"Missing `image.file` ({context}): {image}"
     assert "\\" not in rel, f"`image.file` must use forward slashes ({context}): {rel}"
 
     pattern = rf"^[^/]+\.assets/{scope_prefix}{scope_index:02d}_[0-9]{{2,}}\.png$"
     assert re.match(pattern, rel), f"`image.file` does not match {pattern} ({context}): {rel}"
-
-    if "link_source" in image:
-        assert isinstance(image["link_source"], str) and image["link_source"], (
-            f"Empty `image.link_source` ({context}): {image}"
-        )
 
     if yaml_path is not None:
         expected_assets_name = f"{yaml_path.stem}.assets"
@@ -261,14 +313,16 @@ def validate_excel_schema(
     *,
     yaml_path: Path | None = None,
     expect_images: bool = True,
+    allow_export_error: bool = False,
 ) -> list[str]:
     """Validate Excel YAML output against docs/excel_output_format.md and return exported PNG paths."""
     exported_files: list[str] = []
 
-    assert "workbook" in data and "sheets" in data, f"Missing top-level keys: {list(data)}"
+    _assert_keys(data, required={"workbook", "sheets"}, ctx="excel root")
     wb = data["workbook"]
     sheets = data["sheets"]
-    assert isinstance(wb, dict) and isinstance(sheets, list)
+    _assert_keys(wb, required={"title", "author", "total_sheets"}, ctx="workbook")
+    assert isinstance(sheets, list)
     assert isinstance(wb.get("title"), str)
     assert isinstance(wb.get("author"), str)
     assert isinstance(wb.get("total_sheets"), int)
@@ -277,7 +331,12 @@ def validate_excel_schema(
     )
 
     for expected_idx, sheet in enumerate(sheets, start=1):
-        ctx = f"sheet {expected_idx} ({sheet.get('name')})"
+        ctx = f"sheet {expected_idx} ({sheet.get('name') if isinstance(sheet, dict) else sheet})"
+        _assert_keys(
+            sheet,
+            required={"name", "index", "used_range", "cells", "shapes", "connections"},
+            ctx=ctx,
+        )
         assert isinstance(sheet.get("name"), str) and sheet["name"], f"Missing sheet name ({ctx})"
         assert sheet.get("index") == expected_idx, f"Sheet index mismatch ({ctx}): {sheet.get('index')}"
         assert isinstance(sheet.get("used_range"), str) and sheet["used_range"], f"Missing used_range ({ctx})"
@@ -298,6 +357,7 @@ def validate_excel_schema(
                 sheet_idx=expected_idx,
                 yaml_path=yaml_path,
                 expect_images=expect_images,
+                allow_export_error=allow_export_error,
                 exported_files=exported_files,
                 ctx=ctx,
             )
@@ -305,6 +365,7 @@ def validate_excel_schema(
         conns = sheet.get("connections")
         assert isinstance(conns, list), f"`connections` must be a list ({ctx})"
         for conn in conns:
+            _assert_keys(conn, required={"name", "begin", "end", "direction"}, ctx=f"{ctx} connection")
             assert isinstance(conn.get("name"), str) and conn["name"]
             assert isinstance(conn.get("begin"), str) and conn["begin"]
             assert isinstance(conn.get("end"), str) and conn["end"]
@@ -319,14 +380,28 @@ def _validate_excel_shape(
     sheet_idx: int,
     yaml_path: Path | None,
     expect_images: bool,
+    allow_export_error: bool,
     exported_files: list[str],
     ctx: str,
 ) -> None:
-    sctx = f"{ctx} shape {shp.get('name')}"
+    sctx = f"{ctx} shape {shp.get('name') if isinstance(shp, dict) else shp}"
+    _assert_keys(
+        shp,
+        required={"name", "type", "left", "top", "width", "height"},
+        optional={"text", "alt_text", "top_left_cell", "bottom_right_cell", "image", "images"},
+        ctx=sctx,
+    )
     assert isinstance(shp.get("name"), str) and shp["name"], f"Missing shape name ({sctx})"
     assert isinstance(shp.get("type"), str) and shp["type"], f"Missing shape type ({sctx})"
     for coord in ("left", "top", "width", "height"):
         assert _is_number(shp.get(coord)), f"Missing/non-numeric {coord} ({sctx}): {shp}"
+
+    _assert_optional_non_empty_str(shp, "text", sctx)
+    _assert_optional_non_empty_str(shp, "alt_text", sctx)
+    if shp["type"] in {"Picture", "LinkedPicture"}:
+        assert "text" not in shp, f"Picture shape must emit alt_text instead of text ({sctx}): {shp}"
+    if shp["type"] != "Group":
+        assert "images" not in shp, f"Non-group shape must not emit `images` ({sctx}): {shp}"
 
     for anchor in ("top_left_cell", "bottom_right_cell"):
         if anchor in shp:
@@ -341,6 +416,7 @@ def _validate_excel_shape(
             scope_index=sheet_idx,
             yaml_path=yaml_path,
             expect_images=expect_images,
+            allow_export_error=allow_export_error,
             context=sctx,
         )
         if rel:
@@ -354,6 +430,7 @@ def _validate_excel_shape(
                 sheet_idx=sheet_idx,
                 yaml_path=yaml_path,
                 expect_images=expect_images,
+                allow_export_error=allow_export_error,
                 exported_files=exported_files,
                 ctx=sctx,
             )
@@ -364,14 +441,20 @@ def validate_ppt_schema(
     *,
     yaml_path: Path | None = None,
     expect_images: bool = True,
+    allow_export_error: bool = False,
 ) -> list[str]:
     """Validate PowerPoint YAML output against docs/ppt_output_format.md and return exported PNG paths."""
     exported_files: list[str] = []
 
-    assert "presentation" in data and "slides" in data, f"Missing top-level keys: {list(data)}"
+    _assert_keys(data, required={"presentation", "slides"}, ctx="ppt root")
     pres = data["presentation"]
     slides = data["slides"]
-    assert isinstance(pres, dict) and isinstance(slides, list)
+    _assert_keys(
+        pres,
+        required={"title", "author", "total_slides", "slide_width", "slide_height"},
+        ctx="presentation",
+    )
+    assert isinstance(slides, list)
     assert isinstance(pres.get("title"), str)
     assert isinstance(pres.get("author"), str)
     assert isinstance(pres.get("total_slides"), int)
@@ -383,6 +466,11 @@ def validate_ppt_schema(
 
     for expected_idx, slide in enumerate(slides, start=1):
         ctx = f"slide {expected_idx}"
+        _assert_keys(
+            slide,
+            required={"slide", "title", "layout", "notes", "shapes", "connections", "comments"},
+            ctx=ctx,
+        )
         assert slide.get("slide") == expected_idx, f"Slide number mismatch ({ctx}): {slide.get('slide')}"
         assert isinstance(slide.get("title"), str)
         assert isinstance(slide.get("layout"), str)
@@ -396,6 +484,7 @@ def validate_ppt_schema(
                 slide_idx=expected_idx,
                 yaml_path=yaml_path,
                 expect_images=expect_images,
+                allow_export_error=allow_export_error,
                 exported_files=exported_files,
                 ctx=ctx,
             )
@@ -403,6 +492,7 @@ def validate_ppt_schema(
         conns = slide.get("connections")
         assert isinstance(conns, list), f"`connections` must be a list ({ctx})"
         for conn in conns:
+            _assert_keys(conn, required={"name", "begin", "end", "direction"}, ctx=f"{ctx} connection")
             assert isinstance(conn.get("name"), str) and conn["name"]
             assert isinstance(conn.get("begin"), str) and conn["begin"]
             assert isinstance(conn.get("end"), str) and conn["end"]
@@ -411,6 +501,7 @@ def validate_ppt_schema(
         comments = slide.get("comments")
         assert isinstance(comments, list), f"`comments` must be a list ({ctx})"
         for cmt in comments:
+            _assert_keys(cmt, required={"author", "text"}, ctx=f"{ctx} comment")
             assert isinstance(cmt.get("author"), str)
             assert isinstance(cmt.get("text"), str)
 
@@ -423,19 +514,41 @@ def _validate_ppt_shape(
     slide_idx: int,
     yaml_path: Path | None,
     expect_images: bool,
+    allow_export_error: bool,
     exported_files: list[str],
     ctx: str,
 ) -> None:
-    sctx = f"{ctx} shape {shp.get('name')}"
+    sctx = f"{ctx} shape {shp.get('name') if isinstance(shp, dict) else shp}"
+    _assert_keys(
+        shp,
+        required={"name", "type", "left", "top", "width", "height"},
+        optional={"text", "alt_text", "markdown_table", "image", "images"},
+        ctx=sctx,
+    )
     assert isinstance(shp.get("name"), str) and shp["name"], f"Missing shape name ({sctx})"
     assert isinstance(shp.get("type"), str) and shp["type"], f"Missing shape type ({sctx})"
     for coord in ("left", "top", "width", "height"):
         assert _is_number(shp.get(coord)), f"Missing/non-numeric {coord} ({sctx}): {shp}"
 
+    _assert_optional_non_empty_str(shp, "text", sctx)
+    _assert_optional_non_empty_str(shp, "alt_text", sctx)
+    _assert_optional_non_empty_str(shp, "markdown_table", sctx)
+
+    if shp["type"] in {"Picture", "LinkedPicture"}:
+        assert "text" not in shp and "markdown_table" not in shp, (
+            f"Picture shape must not emit text/markdown_table ({sctx}): {shp}"
+        )
+
     if shp["type"] == "Table":
+        assert "text" not in shp, f"Table shape must use markdown_table instead of text ({sctx}): {shp}"
         assert isinstance(shp.get("markdown_table"), str) and "|" in shp["markdown_table"], (
             f"Table shape missing markdown_table ({sctx}): {shp}"
         )
+    else:
+        assert "markdown_table" not in shp, f"Non-table shape must not emit markdown_table ({sctx}): {shp}"
+
+    if shp["type"] != "Group":
+        assert "images" not in shp, f"Non-group shape must not emit `images` ({sctx}): {shp}"
 
     if "image" in shp:
         rel = _validate_image_block(
@@ -444,6 +557,7 @@ def _validate_ppt_shape(
             scope_index=slide_idx,
             yaml_path=yaml_path,
             expect_images=expect_images,
+            allow_export_error=allow_export_error,
             context=sctx,
         )
         if rel:
@@ -457,6 +571,7 @@ def _validate_ppt_shape(
                 slide_idx=slide_idx,
                 yaml_path=yaml_path,
                 expect_images=expect_images,
+                allow_export_error=allow_export_error,
                 exported_files=exported_files,
                 ctx=sctx,
             )
@@ -467,14 +582,16 @@ def validate_word_schema(
     *,
     yaml_path: Path | None = None,
     expect_images: bool = True,
+    allow_export_error: bool = False,
 ) -> list[str]:
     """Validate Word YAML output against docs/word_output_format.md and return exported PNG paths."""
     exported_files: list[str] = []
 
-    assert "document" in data and "pages" in data, f"Missing top-level keys: {list(data)}"
+    _assert_keys(data, required={"document", "pages"}, ctx="word root")
     doc = data["document"]
     pages = data["pages"]
-    assert isinstance(doc, dict) and isinstance(pages, list)
+    _assert_keys(doc, required={"title", "author", "total_pages"}, ctx="document")
+    assert isinstance(pages, list)
     assert isinstance(doc.get("title"), str)
     assert isinstance(doc.get("author"), str)
     assert isinstance(doc.get("total_pages"), int)
@@ -484,6 +601,11 @@ def validate_word_schema(
 
     for expected_idx, page in enumerate(pages, start=1):
         ctx = f"page {expected_idx}"
+        _assert_keys(
+            page,
+            required={"page", "header", "footer", "content", "shapes", "connections", "footnotes", "comments"},
+            ctx=ctx,
+        )
         assert page.get("page") == expected_idx, f"Page number mismatch ({ctx}): {page.get('page')}"
         assert isinstance(page.get("header"), str)
         assert isinstance(page.get("footer"), str)
@@ -497,6 +619,7 @@ def validate_word_schema(
                 page_idx=expected_idx,
                 yaml_path=yaml_path,
                 expect_images=expect_images,
+                allow_export_error=allow_export_error,
                 exported_files=exported_files,
                 ctx=ctx,
             )
@@ -504,6 +627,7 @@ def validate_word_schema(
         conns = page.get("connections")
         assert isinstance(conns, list), f"`connections` must be a list ({ctx})"
         for conn in conns:
+            _assert_keys(conn, required={"name", "begin", "end"}, ctx=f"{ctx} connection")
             assert isinstance(conn.get("name"), str) and conn["name"]
             assert isinstance(conn.get("begin"), str) and conn["begin"]
             assert isinstance(conn.get("end"), str) and conn["end"]
@@ -511,12 +635,14 @@ def validate_word_schema(
         footnotes = page.get("footnotes")
         assert isinstance(footnotes, list), f"`footnotes` must be a list ({ctx})"
         for fn in footnotes:
+            _assert_keys(fn, required={"id", "text"}, ctx=f"{ctx} footnote")
             assert isinstance(fn.get("id"), int)
             assert isinstance(fn.get("text"), str)
 
         comments = page.get("comments")
         assert isinstance(comments, list), f"`comments` must be a list ({ctx})"
         for cmt in comments:
+            _assert_keys(cmt, required={"author", "text", "reference_text"}, ctx=f"{ctx} comment")
             assert isinstance(cmt.get("author"), str)
             assert isinstance(cmt.get("text"), str)
             assert isinstance(cmt.get("reference_text"), str)
@@ -530,21 +656,43 @@ def _validate_word_shape(
     page_idx: int,
     yaml_path: Path | None,
     expect_images: bool,
+    allow_export_error: bool,
     exported_files: list[str],
     ctx: str,
 ) -> None:
-    sctx = f"{ctx} shape {shp.get('name')}"
+    sctx = f"{ctx} shape {shp.get('name') if isinstance(shp, dict) else shp}"
+    assert isinstance(shp, dict), f"Expected shape mapping ({sctx}), got {type(shp)}"
+    if "inline" in shp:
+        assert shp["inline"] is True, f"`inline` key must only be emitted when True ({sctx}): {shp}"
+    is_inline = shp.get("inline") is True
+    if is_inline:
+        _assert_keys(
+            shp,
+            required={"name", "type", "inline", "width", "height"},
+            optional={"text", "alt_text", "image"},
+            ctx=sctx,
+        )
+    else:
+        _assert_keys(
+            shp,
+            required={"name", "type", "left", "top", "width", "height"},
+            optional={"text", "alt_text", "image", "images"},
+            ctx=sctx,
+        )
+
     assert isinstance(shp.get("name"), str) and shp["name"], f"Missing shape name ({sctx})"
     assert isinstance(shp.get("type"), str) and shp["type"], f"Missing shape type ({sctx})"
 
-    is_inline = shp.get("inline") is True
     required_coords = ("width", "height") if is_inline else ("left", "top", "width", "height")
     for coord in required_coords:
         assert _is_number(shp.get(coord)), f"Missing/non-numeric {coord} ({sctx}): {shp}"
-    if is_inline:
-        assert "left" not in shp and "top" not in shp, (
-            f"Inline shape should not emit absolute left/top ({sctx}): {shp}"
-        )
+
+    _assert_optional_non_empty_str(shp, "text", sctx)
+    _assert_optional_non_empty_str(shp, "alt_text", sctx)
+    if shp["type"] in {"Picture", "LinkedPicture"}:
+        assert "text" not in shp, f"Picture shape must emit alt_text instead of text ({sctx}): {shp}"
+    if shp["type"] != "Group":
+        assert "images" not in shp, f"Non-group shape must not emit `images` ({sctx}): {shp}"
 
     if "image" in shp:
         rel = _validate_image_block(
@@ -553,6 +701,7 @@ def _validate_word_shape(
             scope_index=page_idx,
             yaml_path=yaml_path,
             expect_images=expect_images,
+            allow_export_error=allow_export_error,
             context=sctx,
         )
         if rel:
@@ -566,6 +715,7 @@ def _validate_word_shape(
                 page_idx=page_idx,
                 yaml_path=yaml_path,
                 expect_images=expect_images,
+                allow_export_error=allow_export_error,
                 exported_files=exported_files,
                 ctx=sctx,
             )
