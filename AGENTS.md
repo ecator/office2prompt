@@ -117,11 +117,41 @@ The core conversion scripts are located under `skills/office2prompt/scripts/`:
   - Temporary files (e.g., in `%TEMP%`) must be deleted after conversion, including on error paths.
 - **Failure Handling**: A failed image export must never abort the document. Omit `image.file`, emit `image.export_error: "<message>"`, write a warning to `WScript.StdErr`, and continue. The exit code stays `0` as long as the YAML output is written successfully.
 
-## 5. Temporary Scripts & Testing Automation (Python)
+## 5. Testing, Quality Assurance & Python Scripts
 
-Agents are permitted and encouraged to use Python scripts to generate test cases, verify test outputs, and accomplish auxiliary tasks. To ensure repository cleanliness and reproducible execution:
+### 5.1. Local Regression Test Suite
 
-- **Location Constraint**: All temporary, ad-hoc, and test-automation scripts **must strictly be placed in the `scratch/` directory** (e.g., `scratch/generate_fixtures.py`). If the `scratch/` directory does not exist, create it first before writing scripts. Do not place transient scripts in the root directory or other source folders.
+- **Background & Design Rationale**:
+  - All three converters depend on real Microsoft Office COM Automation (`Excel.Application`, `PowerPoint.Application`, `Word.Application`) on Windows, so automated verification cannot run on standard cloud CI runners and relies on a reproducible local regression suite.
+  - Rather than committing full-text golden snapshot directories (e.g., `tests/*_output/`), which are brittle across Office versions, font metrics, and Word pagination differences, quality is enforced through **YAML schema validation and semantic/behavioral assertions** over both static fixtures (`tests/excel/`, `tests/ppt/`, `tests/word/`) and dynamically generated feature matrices.
+- **How to Run** (requires Windows, Microsoft Office, and `uv`; no manual Python environment setup needed because `tests/run_tests.py` declares PEP 723 dependencies):
+  ```cmd
+  :: Run the full regression suite
+  uv run tests/run_tests.py
+
+  :: Run a targeted subset (any standard pytest arguments are forwarded)
+  uv run tests/run_tests.py -k excel
+  uv run tests/run_tests.py -k ppt
+  uv run tests/run_tests.py -k word
+  uv run tests/run_tests.py tests/test_cli_and_lifecycle.py
+  ```
+- **Suite Structure & Coverage**:
+  - `tests/run_tests.py`: PEP 723 standalone entry point wrapping `pytest` (disables bytecode and `.pytest_cache` creation to keep the working tree clean, and disables pytest's `faulthandler` SEH hook to suppress harmless pywin32 COM teardown traces).
+  - `tests/conftest.py` & `tests/helpers.py`: `cscript` runner, YAML schema validators matching `docs/*_output_format.md`, PNG integrity verification, and a session-wide Office process tracker that snapshots pre-existing `EXCEL.EXE` / `POWERPNT.EXE` / `WINWORD.EXE` PIDs at start and asserts no newly spawned processes leak on exit.
+  - `tests/test_cli_and_lifecycle.py`: CLI argument counts, exit codes, error handling (missing files, `~$*` lock files, unsupported extensions), and active Office instance / already-open document reuse (lookup by full path and filename without closing the open document or quitting the host application).
+  - `tests/test_excel.py`: Static `.xlsx` / `.xlsm` / `.xls` fixtures plus dynamic coverage for sparse cell omission, formulas/errors/data types, cell anchors, directional connectors, grouped pictures, charts, directory/single-file/stdout modes, temp/hidden-directory filtering, and stale PNG cleanup.
+  - `tests/test_ppt.py`: Static `.pptx` / `.ppt` fixtures (including non-ASCII filenames/content) plus dynamic coverage for layouts, speaker notes, Markdown tables, SmartArt text, connectors, comments, grouped pictures, charts, directory/single-file/stdout modes, and stale PNG cleanup.
+  - `tests/test_word.py`: Static `.docx` / `.doc` fixtures plus dynamic coverage for multi-page numbering resets, headers/footers, Markdown tables, footnotes, comments, inline vs. floating shapes/charts, multi-format conversion (PNG, JPEG, GIF, BMP, TIFF, EMF), linked pictures (`link_source`), directory/single-file/stdout modes, and stale PNG cleanup.
+- **Agent Verification Rules**:
+  - Whenever modifying any converter script (`skills/office2prompt/scripts/*.vbs`), run the affected test module(s) plus `tests/test_cli_and_lifecycle.py` before concluding, and run the full suite (`uv run tests/run_tests.py`) for cross-cutting or shared-contract changes.
+  - Whenever adding a feature or fixing a bug, codify the expected behavior as assertions in `tests/test_*.py` (and add a static fixture under `tests/<app>/` when needed) rather than relying solely on transient `scratch/` scripts or static `*_output/` text snapshots.
+  - Run tests sequentially (do **not** use `pytest-xdist` or parallel Office COM runs) to avoid COM contention and Excel clipboard races; note that Excel picture export tests temporarily overwrite the system clipboard.
+
+### 5.2. Temporary & Ad-Hoc Scripts (Python)
+
+Agents are permitted and encouraged to use Python scripts for one-off experiments, debugging, or fixture inspection. To ensure repository cleanliness and reproducible execution:
+
+- **Location Constraint**: All temporary and ad-hoc scripts **must strictly be placed in the `scratch/` directory** (e.g., `scratch/debug_case.py`). If the `scratch/` directory does not exist, create it first before writing scripts. Do not place transient scripts in the root directory or other source folders.
 - **Inline Script Metadata (PEP 723)**: Any script dependencies must be explicitly declared in the file header using PEP 723 script inline metadata format. For example:
   ```python
   # /// script
@@ -142,21 +172,31 @@ Agents are permitted and encouraged to use Python scripts to generate test cases
 
 ```
 office2prompt/
-├── .agents/                      # Agent customizations & local configs (if applicable)
-├── docs/                         # Output format specifications and schemas
-│   ├── excel_output_format.md    # Excel YAML output schema & examples
-│   ├── ppt_output_format.md      # PowerPoint YAML output schema & examples
-│   └── word_output_format.md     # Word YAML output schema & examples
-├── scratch/                      # Temporary scripts, scratchpads, and ad-hoc test runners
+├── .agents/                          # Agent customizations & local configs (if applicable)
+├── docs/                             # Output format specifications and schemas
+│   ├── excel_output_format.md        # Excel YAML output schema & examples
+│   ├── ppt_output_format.md          # PowerPoint YAML output schema & examples
+│   └── word_output_format.md         # Word YAML output schema & examples
+├── scratch/                          # Temporary scripts and ad-hoc scratchpads (git-ignored)
 ├── skills/
 │   └── office2prompt/
-│       ├── SKILL.md              # Skill definition and usage guidelines
+│       ├── SKILL.md                  # Skill definition and usage guidelines
 │       └── scripts/
-│           ├── excel2prompt.vbs  # Excel to prompt conversion script
-│           ├── ppt2prompt.vbs    # PowerPoint to prompt conversion script
-│           └── word2prompt.vbs   # Word to prompt conversion script
-├── tests/                        # Test documents and verification fixtures
-├── AGENTS.md                     # Agent rules and repository standards
-└── README.md                     # Project documentation
+│           ├── excel2prompt.vbs      # Excel to prompt conversion script
+│           ├── ppt2prompt.vbs        # PowerPoint to prompt conversion script
+│           └── word2prompt.vbs       # Word to prompt conversion script
+├── tests/                            # Automated local regression suite & static fixtures
+│   ├── run_tests.py                  # PEP 723 pytest entry point (`uv run tests/run_tests.py`)
+│   ├── conftest.py                   # Session-level Office process leak guard
+│   ├── helpers.py                    # Shared cscript runner, schema validators & PNG checks
+│   ├── test_cli_and_lifecycle.py     # CLI validation & COM active-instance reuse tests
+│   ├── test_excel.py                 # Excel regression tests
+│   ├── test_ppt.py                   # PowerPoint regression tests
+│   ├── test_word.py                  # Word regression tests
+│   ├── excel/                        # Static Excel fixtures (.xlsx, .xlsm, .xls)
+│   ├── ppt/                          # Static PowerPoint fixtures (.pptx, .ppt)
+│   └── word/                         # Static Word fixtures (.docx, .doc)
+├── AGENTS.md                         # Agent rules and repository standards
+└── README.md                         # Project documentation
 ```
 

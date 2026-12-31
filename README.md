@@ -44,6 +44,20 @@ cscript //Nologo skills\office2prompt\scripts\excel2prompt.vbs data\book.xlsx ou
 cscript //Nologo skills\office2prompt\scripts\ppt2prompt.vbs slides\ out\slides\
 ```
 
+## Testing
+
+Because conversion runs directly against Microsoft Office COM on Windows, regression verification is provided as a self-contained local test suite powered by `uv` and `pytest` (dependencies are declared inline via PEP 723):
+
+```cmd
+:: Run the full regression suite
+uv run tests/run_tests.py
+
+:: Run a targeted subset (any pytest flags are supported)
+uv run tests/run_tests.py -k excel
+uv run tests/run_tests.py -k ppt
+uv run tests/run_tests.py -k word
+```
+
 ## Notes
 
 - Each script runs standalone without importing other local scripts.
@@ -65,7 +79,7 @@ office2prompt/
 │           ├── excel2prompt.vbs
 │           ├── ppt2prompt.vbs
 │           └── word2prompt.vbs
-├── tests/                          # Test fixtures and sample outputs
+├── tests/                          # Automated local regression suite and static fixtures
 ├── AGENTS.md                       # Project guidelines
 └── README.md
 ```
